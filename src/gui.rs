@@ -1886,7 +1886,7 @@ impl Ui {
             Some(tr(&format!(
                 "{problem}\n\nFür Firewall, Mitschnitt und Systemdaten braucht die App einen Helfer mit Administratorrechten. \
                  Er wird nach {} kopiert und gehört dann root – so kann kein Programm unter deinem Konto ihn unbemerkt austauschen. \
-                 Dazu kommt eine Regel, mit der die Passwortabfrage einige Minuten gültig bleibt.\n\nAusgeführt wird:\n{command}",
+                 Dazu kommt eine polkit-Regel, die für jede Aktion des Helfers dein Passwort verlangt.\n\nAusgeführt wird:\n{command}",
                 helper::PATH
             )).as_str()),
         );
@@ -2086,7 +2086,7 @@ impl Ui {
         self.fw_run_all(vec![op]);
     }
 
-    /// Hand the changes to the root helper; the system asks for the password once.
+    /// Hand the changes to the root helper in one request, so the system asks for the password once.
     fn fw_run_all(self: &Rc<Self>, ops: Vec<fwctl::Op>) {
         self.with_helper(Rc::new(move |ui: &Rc<Ui>| ui.fw_run_now(ops.clone())));
     }
@@ -2873,13 +2873,22 @@ impl Ui {
                         for p in c.ports.iter().filter(|p| seen.insert((p.host_port, p.proto.clone(), p.open()))) {
                             let child = info_row(
                                 &format!("{} {} → Container-Port {}", p.proto.to_uppercase(), p.host_port, p.container_port),
-                                &if p.open() {
+                                &if p.everywhere() {
                                     format!("Aus dem ganzen Netz erreichbar. Besser: {}", p.local_binding())
+                                } else if p.open() {
+                                    format!("Aus dem Netz von {} erreichbar. Besser: {}", p.host_ip, p.local_binding())
                                 } else {
                                     format!("Nur auf diesem Laptop erreichbar ({})", p.host_ip)
                                 },
                             );
-                            child.add_suffix(&tag(if p.open() { "Alle Netze" } else { "Nur lokal" }, if p.open() { "error" } else { "success" }));
+                            let reach = if p.everywhere() {
+                                "Alle Netze"
+                            } else if p.open() {
+                                "Ein Netz"
+                            } else {
+                                "Nur lokal"
+                            };
+                            child.add_suffix(&tag(reach, if p.open() { "error" } else { "success" }));
                             if p.open() {
                                 let btn = gtk::Button::from_icon_name("edit-copy-symbolic");
                                 btn.add_css_class("flat");
@@ -2891,14 +2900,15 @@ impl Ui {
                                     toasts.add_toast(adw::Toast::new(tr("Zeile kopiert – in der Compose-Datei unter „ports:“ einsetzen").as_str()));
                                 });
                                 child.add_suffix(&btn);
-                                if c.compose_file.ends_with(".yml") || c.compose_file.ends_with(".yaml") {
+                                let yaml = |f: &String| f.ends_with(".yml") || f.ends_with(".yaml");
+                                if !c.compose.service.is_empty() && !c.compose.files.is_empty() && c.compose.files.iter().all(yaml) {
                                     let fix = gtk::Button::with_label(tr("Beschränken …").as_str());
                                     fix.set_valign(gtk::Align::Center);
                                     fix.set_tooltip_text(Some(tr("Ändert die Compose-Datei so, dass der Port nur noch auf diesem Laptop erreichbar ist").as_str()));
-                                    let (weak, file, port) = (Rc::downgrade(&ui), c.compose_file.clone(), p.container_port.clone());
+                                    let (weak, compose, port) = (Rc::downgrade(&ui), c.compose.clone(), p.container_port.clone());
                                     fix.connect_clicked(move |_| {
                                         if let Some(ui) = weak.upgrade() {
-                                            ui.confirm_restrict(&file, &port);
+                                            ui.confirm_restrict(&compose, &port);
                                         }
                                     });
                                     child.add_suffix(&fix);
@@ -2927,24 +2937,30 @@ impl Ui {
     // --------------------------------------- docker: restrict, image scan
 
     /// Show the exact change to the compose file, then apply it and recreate the container.
-    fn confirm_restrict(self: &Rc<Self>, compose_file: &str, container_port: &str) {
+    fn confirm_restrict(self: &Rc<Self>, compose: &docker::Compose, container_port: &str) {
         if crate::demo::enabled() {
             self.toast("Demo-Modus: Hier wird nichts am System geändert.");
             return;
         }
-        let changes = std::fs::read_to_string(compose_file).ok().and_then(|t| docker::bind_local(&t, container_port));
-        let Some((_, changes)) = changes else {
+        let plan = docker::plan_restrict(compose, container_port);
+        if plan.is_empty() {
             self.toast("In der Compose-Datei steht keine Port-Zeile, die sich automatisch ändern lässt.");
             return;
-        };
-        let diff: Vec<String> = changes.iter().map(|(old, new)| format!("{old}\nwird zu\n{new}")).collect();
+        }
+        let files: Vec<String> = plan
+            .iter()
+            .map(|(file, _, _, changes)| {
+                let diff: Vec<String> = changes.iter().map(|(old, new)| format!("{old}\nwird zu\n{new}")).collect();
+                format!("In {file}:\n\n{}", diff.join("\n\n"))
+            })
+            .collect();
         let dialog = adw::AlertDialog::new(
             Some(tr("Port auf diesen Laptop beschränken?").as_str()),
             Some(tr(&format!(
-                "In {compose_file}:\n\n{}\n\nDanach läuft „docker compose up -d“; der Container startet dabei kurz neu. \
+                "{}\n\nDanach läuft „docker compose up -d“; der Container startet dabei kurz neu. \
                  Der Dienst ist anschließend nur noch von diesem Laptop aus erreichbar. \
-                 Die bisherige Datei bleibt als {compose_file}.picket-sicherung erhalten.",
-                diff.join("\n\n")
+                 Die bisherige Fassung jeder geänderten Datei bleibt daneben als <Datei>.picket-sicherung erhalten.",
+                files.join("\n\n")
             )).as_str()),
         );
         dialog.add_response("cancel", tr("Abbrechen").as_str());
@@ -2952,15 +2968,15 @@ impl Ui {
         dialog.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
-        let (ui, file, port) = (self.clone(), compose_file.to_string(), container_port.to_string());
+        let (ui, compose, port) = (self.clone(), compose.clone(), container_port.to_string());
         dialog.connect_response(None, move |_, response| {
             if response != "apply" {
                 return;
             }
             ui.toast("Container wird neu gestartet …");
-            let (ui, file, port) = (ui.clone(), file.clone(), port.clone());
+            let (ui, compose, port) = (ui.clone(), compose.clone(), port.clone());
             glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || docker::restrict_port(&file, &port)).await.unwrap_or_else(|_| Err("Abbruch".into()));
+                let result = gio::spawn_blocking(move || docker::restrict_port(&compose, &port)).await.unwrap_or_else(|_| Err("Abbruch".into()));
                 match result {
                     Ok(msg) => ui.toast(&msg),
                     Err(e) => {

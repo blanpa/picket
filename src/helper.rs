@@ -13,8 +13,8 @@ use std::path::Path;
 
 pub const PATH: &str = "/usr/local/libexec/picket-helper";
 pub const POLICY: &str = "/usr/share/polkit-1/actions/io.github.blanpa.Picket.policy";
-/// Raised whenever the helper's commands change, so the window notices an outdated copy.
-pub const PROTOCOL: u32 = 2;
+/// Raised whenever the helper's commands or its polkit rule change, so the window notices an outdated copy.
+pub const PROTOCOL: u32 = 3;
 
 /// What the helper copy may be asked to do.
 /// Files installed under the program's former name; removed when the helper is (re)installed.
@@ -38,7 +38,7 @@ fn policy() -> String {
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">{PATH}</annotate>
   </action>

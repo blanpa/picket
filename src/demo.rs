@@ -6,7 +6,7 @@
 //! demo mode: the window refuses every action that would.
 
 use crate::devices::{Device, Network};
-use crate::docker::{Container, Port};
+use crate::docker::{Compose, Container, Port};
 use crate::fwctl::{self, Verdict};
 use crate::history::Entry;
 use crate::model::{self, Category, Finding, HostInfo, PrivInfo, Report, Status};
@@ -246,6 +246,7 @@ pub fn devices() -> Vec<Network> {
     plug.is_new = true;
     plug.first_seen = now - 900;
     vec![Network {
+        id: "3c:a6:2f:10:20:30".into(),
         iface: "wlp2s0".into(),
         wireless: true,
         subnet: "192.168.1.0/24".into(),
@@ -273,6 +274,12 @@ pub fn containers() -> Vec<Container> {
         user: user.into(),
         ports,
         compose_file: "/home/demo/shop/docker-compose.yml".into(),
+        compose: Compose {
+            project: "shop".into(),
+            service: name.into(),
+            dir: "/home/demo/shop".into(),
+            files: vec!["/home/demo/shop/docker-compose.yml".into()],
+        },
         ..Default::default()
     };
     let mut portainer = container("portainer", "portainer/portainer-ce:2.21", "", vec![port("127.0.0.1", 9443, "9443")]);
@@ -316,7 +323,7 @@ pub fn events() -> Vec<Event> {
 }
 
 pub fn history_days() -> Vec<String> {
-    vec![util::date("+%F"), util::date("--date=-1 day +%F")]
+    vec![util::date("+%F"), util::format_time(util::now() - 86400, "+%F")]
 }
 
 pub fn history() -> Vec<Entry> {

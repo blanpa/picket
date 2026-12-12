@@ -39,7 +39,11 @@ pub fn for_finding(id: &str) -> Option<Fix> {
 }
 
 fn run(name: &str, args: &[&str], timeout_s: u64) -> Result<(), String> {
-    match util::run(name, args, timeout_s) {
+    outcome(name, util::run(name, args, timeout_s))
+}
+
+fn outcome(name: &str, out: Option<util::Out>) -> Result<(), String> {
+    match out {
         Some(o) if o.ok => Ok(()),
         Some(o) => {
             let msg = if o.stderr.trim().is_empty() { o.stdout } else { o.stderr };
@@ -111,10 +115,10 @@ pub fn apply(id: &str) -> Result<String, String> {
         "sw.listage" => run("apt-get", &["update"], 600).map(|_| "Paketlisten aktualisiert.".into()),
         "sw.updates" => {
             run("apt-get", &["update"], 600)?;
-            run(
-                "env",
-                &["DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "upgrade"],
-                3600,
+            // No time limit: dpkg stopped in the middle of an upgrade leaves the system half-configured.
+            outcome(
+                "apt-get",
+                util::run_to_end("env", &["DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "-o", "Dpkg::Options::=--force-confold", "upgrade"]),
             )?;
             Ok("Updates installiert.".into())
         }

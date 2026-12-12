@@ -230,15 +230,16 @@ fn setuid(home: &Path) -> Finding {
     let loose = find(&[&home_s, "/tmp", "/var/tmp", "/dev/shm"], 90);
 
     // Which system files belong to no package?
-    let mut unowned: Vec<String> = Vec::new();
-    for chunk in system.chunks(100) {
-        let mut args = vec!["-S"];
-        args.extend(chunk.iter().map(String::as_str));
-        let owned: BTreeSet<String> = util::run("dpkg", &args, 60)
-            .map(|o| o.stdout.lines().filter_map(|l| l.split_once(": ").map(|x| x.1.trim().to_string())).collect())
-            .unwrap_or_default();
-        unowned.extend(chunk.iter().filter(|p| !owned.contains(*p)).cloned());
-    }
+    let Some(unowned) = unpackaged(&system) else {
+        return if loose.is_empty() {
+            f.set(Status::Unknown, format!("{} gefunden; ob sie zu Paketen gehören, ist ohne dpkg oder rpm nicht prüfbar.", util::plural(system.len(), "set-uid-Datei", "set-uid-Dateien")))
+                .details(system)
+        } else {
+            f.set(Status::Crit, format!("{} in deinem Ordner oder in /tmp.", util::plural(loose.len(), "set-uid-Datei liegt", "set-uid-Dateien liegen")))
+                .details(loose)
+                .fix("Diese Dateien haben dort nichts zu suchen. Herkunft prüfen; im Zweifel das set-uid-Bit entfernen.", &["chmod u-s,g-s <datei>"])
+        };
+    };
     if !loose.is_empty() {
         f.set(Status::Crit, format!("{} in deinem Ordner oder in /tmp.", util::plural(loose.len(), "set-uid-Datei liegt", "set-uid-Dateien liegen")))
             .details(loose)
@@ -253,9 +254,53 @@ fn setuid(home: &Path) -> Finding {
     }
 }
 
+/// The package manager that installed the system: dpkg (Debian, Ubuntu) or rpm (Fedora, openSUSE).
+/// Either may also be installed on the other kind of system, with an empty database.
+fn package_manager() -> Option<&'static str> {
+    let dpkg_db = std::fs::metadata("/var/lib/dpkg/status").map(|m| m.len() > 0).unwrap_or(false);
+    if dpkg_db && util::which("dpkg").is_some() {
+        Some("dpkg")
+    } else if util::which("rpm").is_some() {
+        Some("rpm")
+    } else {
+        None
+    }
+}
+
+/// The files no installed package owns; None when there is no package database to ask.
+fn unpackaged(files: &[String]) -> Option<Vec<String>> {
+    let tool = package_manager()?;
+    let mut unowned = Vec::new();
+    for chunk in files.chunks(100) {
+        let mut args = vec![if tool == "dpkg" { "-S" } else { "-qf" }];
+        args.extend(chunk.iter().map(String::as_str));
+        let out = util::run(tool, &args, 60).map(|o| o.stdout).unwrap_or_default();
+        if tool == "dpkg" {
+            let owned = parse_dpkg_owned(&out);
+            unowned.extend(chunk.iter().filter(|p| !owned.contains(p.as_str())).cloned());
+        } else {
+            unowned.extend(parse_rpm_unowned(&out));
+        }
+    }
+    Some(unowned)
+}
+
+/// Paths named in `dpkg -S` output ("package[, package]: /path").
+fn parse_dpkg_owned(out: &str) -> BTreeSet<&str> {
+    out.lines().filter_map(|l| l.split_once(": ").map(|x| x.1.trim())).collect()
+}
+
+/// Paths `rpm -qf` reports as "file /path is not owned by any package".
+fn parse_rpm_unowned(out: &str) -> Vec<String> {
+    out.lines()
+        .filter_map(|l| l.strip_prefix("file ")?.strip_suffix(" is not owned by any package").map(String::from))
+        .collect()
+}
+
 // ------------------------------------------------------------ dpkg verify
 
-/// Paths of changed program files in `dpkg --verify` output (configuration files are expected to change).
+/// Paths of changed program files in `dpkg --verify` or `rpm -Va` output, which share their format
+/// (configuration files are expected to change).
 pub fn parse_dpkg_verify(out: &str) -> Vec<String> {
     out.lines()
         .filter_map(|l| {
@@ -277,8 +322,13 @@ fn verify() -> Finding {
     let f = Finding::new("deep.verify", CAT, "Unveränderte Systemprogramme").why(
         "Jedes Paket bringt Prüfsummen seiner Dateien mit. Ein Systemprogramm, dessen Inhalt nicht mehr dazu passt, wurde nachträglich verändert.",
     );
-    let Some(o) = util::run("dpkg", &["--verify"], 600) else {
-        return f.set(Status::Unknown, "dpkg --verify konnte nicht ausgeführt werden.");
+    let (command, find_package, reinstall) = match package_manager() {
+        Some("dpkg") => (["dpkg", "--verify"], "dpkg -S <datei>", "sudo apt install --reinstall <paket>"),
+        Some(_) => (["rpm", "-Va"], "rpm -qf <datei>", "sudo dnf reinstall <paket>"),
+        None => return f.set(Status::Unknown, "Ohne dpkg oder rpm lassen sich die Systemprogramme nicht mit den Paketen vergleichen."),
+    };
+    let Some(o) = util::run(command[0], &command[1..], 600) else {
+        return f.set(Status::Unknown, format!("{} konnte nicht ausgeführt werden.", command.join(" ")));
     };
     let changed = parse_dpkg_verify(&o.stdout);
     let programs: Vec<&String> = changed
@@ -293,7 +343,7 @@ fn verify() -> Finding {
             .details(programs.iter().take(60).map(|p| p.to_string()))
             .fix(
                 "Herausfinden, zu welchem Paket die Datei gehört, und es neu installieren. Manche Programme (z. B. Treiber-Installer) ersetzen Dateien absichtlich.",
-                &["dpkg -S <datei>", "sudo apt install --reinstall <paket>"],
+                &[find_package, reinstall],
             )
     }
 }
@@ -394,6 +444,13 @@ mod tests {
     fn parses_tool_output() {
         let v = parse_dpkg_verify("??5?????? c /etc/ssh/ssh_config\n??5??????   /usr/bin/sudo\n??5?????? /usr/share/doc/x/README\nmissing     /usr/bin/gone\n");
         assert_eq!(v, ["/usr/bin/sudo", "/usr/share/doc/x/README"]);
+        // rpm -Va writes the same columns.
+        let v = parse_dpkg_verify("S.5....T.  c /etc/sudoers\n..5....T.    /usr/bin/passwd\nmissing     /usr/lib/x\n.M.......    /usr/bin/ping\n");
+        assert_eq!(v, ["/usr/bin/passwd"]);
+        let owned = parse_dpkg_owned("sudo: /usr/bin/sudo\nlogin, passwd: /usr/bin/su\n");
+        assert!(owned.contains("/usr/bin/sudo") && owned.contains("/usr/bin/su") && !owned.contains("/opt/x/helper"));
+        let unowned = parse_rpm_unowned("sudo-1.9.15-1.fc40.x86_64\nfile /opt/x/helper is not owned by any package\nshadow-utils-4.15-1.fc40.x86_64\n");
+        assert_eq!(unowned, ["/opt/x/helper"]);
         let (i, w, s) = parse_lynis("hardening_index=67\nwarning[]=FIRE-4512|iptables module(s) loaded, but no rules active|-|-|\nsuggestion[]=AUTH-9262|Install a PAM module for password strength testing|-|-|\nother=1\n");
         assert_eq!(i, Some(67));
         assert_eq!(w, ["iptables module(s) loaded, but no rules active (FIRE-4512)"]);

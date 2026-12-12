@@ -61,6 +61,8 @@ impl Device {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Network {
+    /// What tells this network apart from others: its router's hardware address, else its subnet.
+    pub id: String,
     pub iface: String,
     pub wireless: bool,
     pub subnet: String,
@@ -136,14 +138,16 @@ struct Known {
 /// Give a device a name of your own; an empty name removes it.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn set_name(mac: &str, name: &str) {
-    let mut known = load_known();
-    let name: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
-    if name.is_empty() {
-        known.names.remove(mac);
-    } else {
-        known.names.insert(mac.to_lowercase(), name);
-    }
-    save_known(&known);
+    util::locked("devices", || {
+        let mut known = load_known();
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(60).collect();
+        if name.is_empty() {
+            known.names.remove(mac);
+        } else {
+            known.names.insert(mac.to_lowercase(), name);
+        }
+        save_known(&known);
+    })
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -213,28 +217,15 @@ fn is_new(first_seen: u64, inventory: Option<u64>, now: u64) -> bool {
 }
 
 fn known_path() -> std::path::PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| util::home().join(".local/state"));
-    base.join("picket/devices.json")
+    util::state_dir().join("devices.json")
 }
 
 fn load_known() -> Known {
-    std::fs::read_to_string(known_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    util::read_json(&known_path()).unwrap_or_default()
 }
 
 fn save_known(k: &Known) {
-    let path = known_path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(k) {
-        let _ = std::fs::write(path, json);
-    }
+    let _ = util::write_json(&known_path(), k);
 }
 
 // --------------------------------------------------------------- discovery
@@ -357,6 +348,11 @@ pub fn discover_with(mode: Mode) -> Vec<Network> {
     if crate::demo::enabled() {
         return crate::demo::devices();
     }
+    // The window's search and the watcher's round both update the known devices.
+    util::locked("devices", || discover_locked(mode))
+}
+
+fn discover_locked(mode: Mode) -> Vec<Network> {
     let active = mode == Mode::Active;
     let ifaces: Vec<net::Iface> = net::read_ifaces()
         .into_iter()
@@ -413,9 +409,13 @@ pub fn discover_with(mode: Mode) -> Vec<Network> {
         let net_id = network_id(gateway.as_ref(), &neigh, &iface.name, own_ip, prefix);
         let entry = known
             .networks
-            .entry(net_id)
+            .entry(net_id.clone())
             .or_insert_with(|| KnownNetwork { inventory: None, devices: BTreeMap::new() });
-        if active && entry.inventory.is_none() {
+        // Only a network that was really swept is complete; a large one is never searched.
+        let sweepable = (MIN_SWEEP_PREFIX..=30).contains(&prefix);
+        if !sweepable {
+            entry.inventory = None;
+        } else if active && entry.inventory.is_none() {
             entry.inventory = Some(now);
         }
         let (inventory, seen) = (entry.inventory, &mut entry.devices);
@@ -477,11 +477,12 @@ pub fn discover_with(mode: Mode) -> Vec<Network> {
         });
 
         networks.push(Network {
+            id: net_id,
             iface: iface.name.clone(),
             wireless: iface.name.starts_with("wl"),
             subnet: format!("{}/{prefix}", network_of(own_ip, prefix)),
             gateway,
-            sweepable: (MIN_SWEEP_PREFIX..=30).contains(&prefix),
+            sweepable,
             inventoried: inventory.is_some(),
             devices,
         });

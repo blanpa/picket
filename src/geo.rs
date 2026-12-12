@@ -114,7 +114,7 @@ pub fn lookup(ip: IpAddr) -> Option<Geo> {
 pub fn download() -> Result<String, String> {
     let dir = util::data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let months = [util::date("+%Y-%m"), util::date("--date=-25 days +%Y-%m")];
+    let months = [util::date("+%Y-%m"), util::format_time(util::now().saturating_sub(25 * 86400), "+%Y-%m")];
     let mut total = 0;
     for kind in ["country", "asn"] {
         let gz = dir.join(format!("dbip-{kind}.mmdb.gz"));

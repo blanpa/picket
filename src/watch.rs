@@ -40,7 +40,8 @@ pub struct State {
     /// None until a baseline exists.
     #[serde(default)]
     pub programs: Option<BTreeMap<String, BTreeSet<String>>>,
-    /// Local networks the laptop has been attached to.
+    /// Local networks the laptop has been attached to, by their router's hardware address.
+    /// Older versions stored "dem Netz <subnet> (Router <ip>)".
     #[serde(default)]
     pub attached: Option<BTreeSet<String>>,
 }
@@ -56,8 +57,8 @@ pub struct Observation {
     pub networks: Vec<(String, Vec<(String, String)>)>,
     /// program -> countries it currently talks to on the Internet
     pub programs: BTreeMap<String, BTreeSet<String>>,
-    /// Every local network the laptop is attached to right now.
-    pub attached: Vec<String>,
+    /// Every local network the laptop is attached to right now: (network id, description).
+    pub attached: Vec<(String, String)>,
     pub firewall_active: bool,
 }
 
@@ -144,8 +145,10 @@ pub fn diff(prev: &State, obs: &Observation, now: u64) -> (Vec<Event>, State) {
 
     // A network the laptop has never been on: the moment to check the firewall.
     let mut attached = prev.attached.clone().unwrap_or_default();
-    for n in &obs.attached {
-        if attached.insert(n.clone()) && prev.attached.is_some() {
+    for (id, n) in &obs.attached {
+        // An entry in the old form stands for this network once and is then replaced.
+        let known = attached.remove(n);
+        if attached.insert(id.clone()) && !known && prev.attached.is_some() {
             events.push(event(
                 now,
                 if obs.firewall_active { "info" } else { "warn" },
@@ -205,7 +208,12 @@ fn observe(report: &Report, snap: &net::NetSnapshot, sweep: bool, firewall_activ
     }
     Observation {
         programs,
-        attached: found.iter().map(|n| format!("dem Netz {} (Router {})", n.subnet, n.gateway.clone().unwrap_or_else(|| "unbekannt".into()))).collect(),
+        // Told apart by the router's hardware address: many networks share the same addresses
+        // (every FRITZ!Box hands out 192.168.178.0/24).
+        attached: found
+            .iter()
+            .map(|n| (n.id.clone(), format!("dem Netz {} (Router {})", n.subnet, n.gateway.clone().unwrap_or_else(|| "unbekannt".into()))))
+            .collect(),
         firewall_active,
         // An accepted finding is no longer urgent.
         findings: report
@@ -220,14 +228,13 @@ fn observe(report: &Report, snap: &net::NetSnapshot, sweep: bool, firewall_activ
             .into_iter()
             .filter(|n| n.inventoried)
             .map(|n| {
-                let key = format!("{} via {}", n.subnet, n.gateway.clone().unwrap_or_default());
                 let devs = n
                     .devices
                     .iter()
                     .filter(|d| !d.is_self)
                     .map(|d| (d.mac.clone(), format!("{} – {} ({})", d.title(), d.ip, d.mac)))
                     .collect();
-                (key, devs)
+                (n.id, devs)
             })
             .collect(),
     }
@@ -253,6 +260,11 @@ fn notify(events: &[Event]) {
 
 /// One watcher round. Returns the new events.
 pub fn run_once(send_notifications: bool) -> Vec<Event> {
+    // The window starts a round when the watcher is switched on, which may meet one from the timer.
+    util::locked("watch", || round(send_notifications))
+}
+
+fn round(send_notifications: bool) -> Vec<Event> {
     let now = util::now();
     let prev: State = util::read_json(&state_path()).unwrap_or_default();
     let full = now.saturating_sub(prev.last_full) > FULL_INTERVAL_S;
@@ -358,7 +370,7 @@ mod tests {
         let with = |programs: &[(&str, &[&str])], nets: &[&str], fw: bool| {
             let mut o = obs(&[], &[], &[]);
             o.programs = programs.iter().map(|(p, c)| (p.to_string(), c.iter().map(|x| x.to_string()).collect())).collect();
-            o.attached = nets.iter().map(|n| n.to_string()).collect();
+            o.attached = nets.iter().map(|n| (n.to_string(), format!("dem Netz {n}"))).collect();
             o.firewall_active = fw;
             o
         };
@@ -378,6 +390,26 @@ mod tests {
         // State from before this feature existed: baseline, no burst of alerts.
         let old = State { ports: Some(BTreeSet::new()), ..Default::default() };
         assert!(diff(&old, &with(&[("browser", &["DE"])], &["Heimnetz"], false), 5).0.is_empty());
+    }
+
+    #[test]
+    fn tells_networks_with_the_same_addresses_apart() {
+        let with = |nets: &[(&str, &str)]| {
+            let mut o = obs(&[], &[], &[]);
+            o.attached = nets.iter().map(|(id, text)| (id.to_string(), text.to_string())).collect();
+            o.firewall_active = false;
+            o
+        };
+        let home = ("3c:a6:2f:00:00:01", "dem Netz 192.168.178.0/24 (Router 192.168.178.1)");
+        let cafe = ("3c:a6:2f:00:00:02", home.1);
+        let (_, base) = diff(&State::default(), &with(&[home]), 1);
+        let (events, _) = diff(&base, &with(&[cafe]), 2);
+        assert_eq!(events.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Neues Netzwerk"]);
+        // A network stored by an older version under its addresses is known, and is stored anew.
+        let old = State { ports: Some(BTreeSet::new()), attached: Some([home.1.to_string()].into()), ..Default::default() };
+        let (events, state) = diff(&old, &with(&[home]), 3);
+        assert!(events.is_empty());
+        assert_eq!(state.attached, Some([home.0.to_string()].into()));
     }
 
     #[test]

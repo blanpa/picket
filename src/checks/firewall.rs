@@ -5,17 +5,8 @@ use crate::util;
 const CAT: Category = Category::Firewall;
 
 /// Whether a host firewall is filtering incoming traffic.
-/// The live `ufw status` from the root snapshot wins over the config file.
 pub fn is_active(ctx: &Ctx) -> bool {
-    let live = ctx
-        .privd
-        .as_ref()
-        .and_then(|p| p.ufw_status.as_ref())
-        .map(|s| s.lines().any(|l| l.trim() == "Status: active"));
-    let configured = util::read("/etc/ufw/ufw.conf")
-        .and_then(|c| util::conf_value(&c, "ENABLED"))
-        .map(|v| v.eq_ignore_ascii_case("yes"));
-    live.or(configured).unwrap_or(false) || util::service_active("firewalld")
+    crate::fwctl::state(ctx.privd.as_ref()).active || util::service_active("firewalld")
 }
 
 pub fn check(ctx: &Ctx) -> Vec<Finding> {
@@ -84,7 +75,7 @@ pub fn check(ctx: &Ctx) -> Vec<Finding> {
 
     // Rules (root only)
     let f = Finding::new("fw.rules", CAT, "Firewall-Regeln");
-    out.push(match ctx.privd.as_ref() {
+    out.push(match crate::fwctl::ufw_snapshot(ctx.privd.as_ref()) {
         Some(p) => {
             let mut f = f;
             match &p.ufw_status {
@@ -105,7 +96,14 @@ pub fn check(ctx: &Ctx) -> Vec<Finding> {
             f
         }
         None => f
-            .set(Status::Unknown, "Die Regeln sind nur mit Root-Rechten lesbar.")
+            .set(
+                Status::Unknown,
+                if ctx.privd.is_some() {
+                    "ufw wurde nach dem letzten Root-Snapshot geändert – die Regeln müssen neu gelesen werden."
+                } else {
+                    "Die Regeln sind nur mit Root-Rechten lesbar."
+                },
+            )
             .why("Für die Regelansicht wird einmalig ein Root-Snapshot benötigt. Er liest nur und ändert nichts.")
             .fix("Root-Snapshot erstellen, danach hier „Neu prüfen“.", &[ctx.root_cmd.as_str()]),
     });

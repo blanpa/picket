@@ -1,6 +1,7 @@
 //! Small helpers: running system tools with a timeout, reading files, time.
 
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -38,14 +39,20 @@ pub fn run_localized(name: &str, args: &[&str], timeout_s: u64) -> Option<Out> {
 /// Run a program at a known path (for tools that live outside the system directories).
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn run_at(path: &Path, args: &[&str], timeout_s: u64) -> Option<Out> {
-    run_bin(path.to_path_buf(), args, timeout_s, true)
+    run_bin(path.to_path_buf(), args, Some(timeout_s), true)
+}
+
+/// Run a tool until it ends, however long that takes: for work that must not be cut off
+/// halfway, such as a package upgrade (dpkg killed mid-way leaves the system half-configured).
+pub fn run_to_end(name: &str, args: &[&str]) -> Option<Out> {
+    run_bin(which(name)?, args, None, true)
 }
 
 fn run_inner(name: &str, args: &[&str], timeout_s: u64, c_locale: bool) -> Option<Out> {
-    run_bin(which(name)?, args, timeout_s, c_locale)
+    run_bin(which(name)?, args, Some(timeout_s), c_locale)
 }
 
-fn run_bin(bin: PathBuf, args: &[&str], timeout_s: u64, c_locale: bool) -> Option<Out> {
+fn run_bin(bin: PathBuf, args: &[&str], timeout_s: Option<u64>, c_locale: bool) -> Option<Out> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -68,12 +75,12 @@ fn run_bin(bin: PathBuf, args: &[&str], timeout_s: u64, c_locale: bool) -> Optio
         let _ = se.read_to_end(&mut buf);
         buf
     });
-    let deadline = Instant::now() + Duration::from_secs(timeout_s);
+    let deadline = timeout_s.map(|t| Instant::now() + Duration::from_secs(t));
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
                     // Kill the whole process group so helpers holding the pipes die too.
                     let _ = Command::new("/bin/kill")
                         .args(["-KILL", "--", &format!("-{}", child.id())])
@@ -196,7 +203,7 @@ pub fn data_dir() -> PathBuf {
     xdg_dir("XDG_DATA_HOME", ".local/share")
 }
 
-/// Local date in the given `date` format, e.g. "+%F".
+/// Today's local date in the given `date` format, e.g. "+%F". For another day use `format_time`.
 pub fn date(format: &str) -> String {
     run_localized("date", &[format], 5).map(|o| o.stdout.trim().to_string()).unwrap_or_default()
 }
@@ -206,7 +213,31 @@ pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), Str
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
+    // Write a copy and swap it in, so a reader never sees a half-written file.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let result = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Run `f` while holding the lock `name` in the state folder. The window and the watcher's
+/// timer run in separate processes; without the lock both could read the same file and the
+/// later write would drop what the other one added.
+pub fn locked<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    let dir = state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(format!("{name}.lock")));
+    if let Ok(file) = &file {
+        // SAFETY: flock on a descriptor this function owns; closing the file releases the lock.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_EX);
+        }
+    }
+    f()
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -239,6 +270,11 @@ pub fn format_bytes(n: u64) -> String {
 /// Format a Unix timestamp in local time with a `date` format such as "+%d.%m. %H:%M".
 pub fn format_time(epoch: u64, format: &str) -> String {
     run_localized("date", &[&format!("--date=@{epoch}"), format], 5).map(|o| o.stdout.trim().to_string()).unwrap_or_default()
+}
+
+/// Unix time of a date that `date` understands, e.g. "2026-01-03T10:15:30Z".
+pub fn parse_time(text: &str) -> Option<u64> {
+    run("date", &[&format!("--date={text}"), "+%s"], 5).filter(|o| o.ok)?.stdout.trim().parse().ok()
 }
 
 /// The program was called "fw-security" before it became Picket: carry the

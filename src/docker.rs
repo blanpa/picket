@@ -12,8 +12,15 @@ pub struct Port {
 }
 
 impl Port {
-    /// Bound to every interface, i.e. reachable from the network.
+    /// Reachable from other machines: bound to every interface, or to the address of a network.
+    /// Only a loopback address keeps a port on the laptop.
     pub fn open(&self) -> bool {
+        !self.host_ip.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+    }
+
+    /// Bound to every interface, i.e. reachable from every network the laptop is in.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub fn everywhere(&self) -> bool {
         matches!(self.host_ip.as_str(), "" | "0.0.0.0" | "::")
     }
 
@@ -38,6 +45,17 @@ pub struct Container {
     pub ports: Vec<Port>,
     /// docker-compose file that defines the container, if any.
     pub compose_file: String,
+    pub compose: Compose,
+}
+
+/// How `docker compose` started a container, from the labels it puts on it.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct Compose {
+    pub project: String,
+    pub service: String,
+    pub dir: String,
+    /// Every file the project was started with, in order; later ones extend earlier ones.
+    pub files: Vec<String>,
 }
 
 impl Container {
@@ -76,8 +94,13 @@ pub fn parse_inspect(json: &str) -> Vec<Container> {
             }
         }
         ports.sort_by_key(|p| (p.host_port, p.host_ip.clone()));
-        let dir = labels["com.docker.compose.project.working_dir"].as_str().unwrap_or("");
-        let files = labels["com.docker.compose.project.config_files"].as_str().unwrap_or("");
+        let label = |key: &str| labels[key].as_str().unwrap_or("").to_string();
+        let compose = Compose {
+            project: label("com.docker.compose.project"),
+            service: label("com.docker.compose.service"),
+            dir: label("com.docker.compose.project.working_dir"),
+            files: label("com.docker.compose.project.config_files").split(',').filter(|f| !f.is_empty()).map(String::from).collect(),
+        };
         out.push(Container {
             name: c["Name"].as_str().unwrap_or("").trim_start_matches('/').to_string(),
             image: c["Config"]["Image"].as_str().unwrap_or("").to_string(),
@@ -96,7 +119,8 @@ pub fn parse_inspect(json: &str) -> Vec<Container> {
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect(),
             ports,
-            compose_file: if files.is_empty() { dir.to_string() } else { files.split(',').next().unwrap_or("").to_string() },
+            compose_file: compose.files.first().unwrap_or(&compose.dir).clone(),
+            compose,
         });
     }
     out.sort_by(|a, b| b.open_ports().len().cmp(&a.open_ports().len()).then(a.name.cmp(&b.name)));
@@ -120,25 +144,46 @@ pub fn list() -> Option<Vec<Container>> {
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-/// Rewrite the `ports:` entries that publish `container_port` so that they bind to
-/// 127.0.0.1. Returns the new text and the changed lines (before, after); None when
-/// nothing needs changing. Works on lines, so comments and layout stay as they are.
-pub fn bind_local(compose: &str, container_port: &str) -> Option<(String, Vec<(String, String)>)> {
+/// Rewrite the entries under `services: <service>: ports:` that publish `container_port`
+/// so that they bind to 127.0.0.1. Returns the new text and the changed lines (before, after);
+/// None when nothing needs changing. Works on lines, so comments and layout stay as they are.
+pub fn bind_local(compose: &str, service: &str, container_port: &str) -> Option<(String, Vec<(String, String)>)> {
     let mut changes = Vec::new();
     let mut out = String::with_capacity(compose.len() + 32);
+    // The keys that enclose the current line, with their indentation.
+    let mut keys: Vec<(usize, &str)> = Vec::new();
     for line in compose.split_inclusive('\n') {
         let body = line.trim_end_matches(['\n', '\r']);
         let ending = &line[body.len()..];
-        match rewrite_port_line(body, container_port) {
-            Some(new) => {
-                changes.push((body.trim().to_string(), new.trim().to_string()));
+        let text = body.trim_start();
+        let indent = body.len() - text.len();
+        if text.is_empty() || text.starts_with('#') {
+            out.push_str(line);
+            continue;
+        }
+        if text == "-" || text.starts_with("- ") {
+            // A list item belongs to the key above it, which may sit at the same indentation.
+            keys.retain(|(i, _)| *i <= indent);
+            let in_ports = matches!(keys.as_slice(), [(_, "services"), (_, s), (_, "ports")] if *s == service);
+            if let Some(new) = in_ports.then(|| rewrite_port_line(body, container_port)).flatten() {
+                changes.push((text.trim_end().to_string(), new.trim().to_string()));
                 out.push_str(&new);
                 out.push_str(ending);
+                continue;
             }
-            None => out.push_str(line),
+        } else if let Some(key) = yaml_key(text) {
+            keys.retain(|(i, _)| *i < indent);
+            keys.push((indent, key));
         }
+        out.push_str(line);
     }
     (!changes.is_empty()).then_some((out, changes))
+}
+
+/// The key of a YAML mapping line such as `ports:` or `image: nginx`.
+fn yaml_key(text: &str) -> Option<&str> {
+    let (key, rest) = text.split_once(':')?;
+    (rest.is_empty() || rest.starts_with([' ', '\t'])).then(|| key.trim().trim_matches(['"', '\'']))
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -156,32 +201,78 @@ fn rewrite_port_line(line: &str, container_port: &str) -> Option<String> {
         Some(q) => value.strip_prefix(q)?.strip_suffix(q)?,
         None => value,
     };
-    // HOST:CONTAINER[/proto]; the host part may be a variable such as ${PORT:-8081}.
+    // [ADDRESS:]HOST:CONTAINER[/proto]; the host part may be a variable such as ${PORT:-8081}.
     let (host, container) = inner.rsplit_once(':')?;
     if container.split('/').next()? != container_port || host.is_empty() || host.contains(' ') {
         return None;
     }
-    let host = match host.strip_prefix("0.0.0.0:") {
-        Some(h) => h,
-        // Already bound to an address (127.0.0.1:…, 192.168…:…, [::1]:…): leave it alone.
-        None if host.starts_with('[') || host.split(':').next().map(|p| p.parse::<std::net::Ipv4Addr>().is_ok()).unwrap_or(false) => return None,
+    let host = match bound_address(host) {
+        // Already kept on the laptop: leave it alone.
+        Some((ip, _)) if ip.is_loopback() => return None,
+        // Every interface (0.0.0.0, [::]) or one network (192.168…): replace the address.
+        Some((_, port)) => port,
+        None if host.starts_with('[') => return None,
         None => host,
     };
     Some(format!("{}- \"127.0.0.1:{host}:{container}\"{comment}", &line[..indent_len]))
 }
 
+/// "192.168.1.5:8080" → (192.168.1.5, "8080"), "[::]:8080" → (::, "8080"); None without an address.
+fn bound_address(host: &str) -> Option<(std::net::IpAddr, &str)> {
+    let (ip, port) = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once("]:")?,
+        None => host.split_once(':').filter(|(ip, _)| ip.parse::<std::net::Ipv4Addr>().is_ok())?,
+    };
+    Some((ip.parse().ok()?, port))
+}
+
+/// A compose file to change: (path, current text, new text, changed lines).
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
-/// Apply `bind_local` to a compose file (a backup is kept next to it) and recreate the service.
-pub fn restrict_port(compose_file: &str, container_port: &str) -> Result<String, String> {
-    let text = std::fs::read_to_string(compose_file).map_err(|e| format!("{compose_file}: {e}"))?;
-    let (new, changes) = bind_local(&text, container_port).ok_or("In der Compose-Datei gibt es keine passende Port-Zeile.")?;
-    let backup = format!("{compose_file}.picket-sicherung");
-    if !std::path::Path::new(&backup).exists() {
-        std::fs::write(&backup, &text).map_err(|e| format!("{backup}: {e}"))?;
+pub type Rewrite = (String, String, String, Vec<(String, String)>);
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+/// How every file of the project would change to keep `container_port` of the service on the laptop.
+pub fn plan_restrict(compose: &Compose, container_port: &str) -> Vec<Rewrite> {
+    compose
+        .files
+        .iter()
+        .filter_map(|file| {
+            let text = std::fs::read_to_string(file).ok()?;
+            let (new, changes) = bind_local(&text, &compose.service, container_port)?;
+            Some((file.clone(), text, new, changes))
+        })
+        .collect()
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+/// Apply `plan_restrict` (a backup of each changed file is kept next to it) and recreate the project
+/// with the same files, name and folder it was started with.
+pub fn restrict_port(compose: &Compose, container_port: &str) -> Result<String, String> {
+    let plan = plan_restrict(compose, container_port);
+    if plan.is_empty() {
+        return Err("In der Compose-Datei gibt es keine passende Port-Zeile.".into());
     }
-    std::fs::write(compose_file, new).map_err(|e| format!("{compose_file}: {e}"))?;
-    match util::run("docker", &["compose", "-f", compose_file, "up", "-d"], 600) {
-        Some(o) if o.ok => Ok(format!("{} Zeile(n) geändert, Container neu gestartet.", changes.len())),
+    for (file, text, new, _) in &plan {
+        let backup = format!("{file}.picket-sicherung");
+        if !std::path::Path::new(&backup).exists() {
+            std::fs::write(&backup, text).map_err(|e| format!("{backup}: {e}"))?;
+        }
+        std::fs::write(file, new).map_err(|e| format!("{file}: {e}"))?;
+    }
+    let mut args = vec!["compose"];
+    if !compose.project.is_empty() {
+        args.extend(["--project-name", compose.project.as_str()]);
+    }
+    if !compose.dir.is_empty() {
+        args.extend(["--project-directory", compose.dir.as_str()]);
+    }
+    for file in &compose.files {
+        args.extend(["-f", file.as_str()]);
+    }
+    args.extend(["up", "-d"]);
+    let changed: usize = plan.iter().map(|p| p.3.len()).sum();
+    match util::run("docker", &args, 600) {
+        Some(o) if o.ok => Ok(format!("{changed} Zeile(n) geändert, Container neu gestartet.")),
         Some(o) => Err(format!("Die Datei ist geändert, aber „docker compose up -d“ meldet: {}", o.stderr.trim().lines().last().unwrap_or(""))),
         None => Err("Die Datei ist geändert, aber „docker compose up -d“ ließ sich nicht starten.".into()),
     }
@@ -260,21 +351,43 @@ mod tests {
 
     #[test]
     fn restricts_published_ports_in_compose_files() {
-        let file = "services:\n  web:\n    ports:\n      - \"${PORT:-8081}:8080\"\n    restart: unless-stopped\n  api:\n    ports:\n      - 9000:9000   # debug\n      - '0.0.0.0:8443:8080/tcp'\n      - \"127.0.0.1:7000:8080\"\n    volumes:\n      - ./data:/data\n";
-        let (new, changes) = bind_local(file, "8080").unwrap();
+        let file = "services:\n  web:\n    ports:\n      - \"${PORT:-8081}:8080\"\n    restart: unless-stopped\n  api:\n    environment:\n      - REDIS_URL=redis:8080\n    ports:\n    - 9000:9000   # debug\n    - '0.0.0.0:8443:8080/tcp'\n    - \"127.0.0.1:7000:8080\"\n    - 192.168.178.20:8444:8080\n    - \"[::]:8445:8080\"\n    command:\n      - api:8080\n    volumes:\n      - ./data:/data\n";
+        let (new, changes) = bind_local(file, "api", "8080").unwrap();
         assert_eq!(changes, [
-            ("- \"${PORT:-8081}:8080\"".to_string(), "- \"127.0.0.1:${PORT:-8081}:8080\"".to_string()),
             ("- '0.0.0.0:8443:8080/tcp'".to_string(), "- \"127.0.0.1:8443:8080/tcp\"".to_string()),
+            ("- 192.168.178.20:8444:8080".to_string(), "- \"127.0.0.1:8444:8080\"".to_string()),
+            ("- \"[::]:8445:8080\"".to_string(), "- \"127.0.0.1:8445:8080\"".to_string()),
         ]);
-        // Everything else, including the already local binding and the volume, is untouched.
-        assert!(new.contains("      - 9000:9000   # debug\n      - \"127.0.0.1:8443:8080/tcp\"\n      - \"127.0.0.1:7000:8080\"\n"));
+        // The other service, the environment, the command, the local binding and the volume stay as they are.
+        assert!(new.contains("      - \"${PORT:-8081}:8080\"\n"));
+        assert!(new.contains("      - REDIS_URL=redis:8080\n"));
+        assert!(new.contains("      - api:8080\n"));
+        assert!(new.contains("    - 9000:9000   # debug\n    - \"127.0.0.1:8443:8080/tcp\"\n    - \"127.0.0.1:7000:8080\"\n"));
         assert!(new.contains("      - ./data:/data\n"));
         assert_eq!(new.lines().count(), file.lines().count());
-        let (new, changes) = bind_local(file, "9000").unwrap();
+        let (new, changes) = bind_local(file, "web", "8080").unwrap();
+        assert_eq!(changes, [("- \"${PORT:-8081}:8080\"".to_string(), "- \"127.0.0.1:${PORT:-8081}:8080\"".to_string())]);
+        assert!(new.contains("    - '0.0.0.0:8443:8080/tcp'\n"));
+        let (new, changes) = bind_local(file, "api", "9000").unwrap();
         assert_eq!(changes[0].1, "- \"127.0.0.1:9000:9000\"   # debug");
         assert!(new.contains("- \"127.0.0.1:9000:9000\"   # debug\n"));
-        assert!(bind_local(file, "1234").is_none());
-        assert!(bind_local(&bind_local(file, "8080").unwrap().0, "8080").is_none()); // idempotent
+        assert!(bind_local(file, "api", "1234").is_none());
+        assert!(bind_local(file, "db", "8080").is_none());
+        assert!(bind_local(&bind_local(file, "api", "8080").unwrap().0, "api", "8080").is_none()); // idempotent
+    }
+
+    #[test]
+    fn tells_local_ports_from_reachable_ones() {
+        let port = |ip: &str| Port { host_ip: ip.into(), host_port: 80, container_port: "80".into(), proto: "tcp".into() };
+        for ip in ["", "0.0.0.0", "::"] {
+            assert!(port(ip).open() && port(ip).everywhere());
+        }
+        for ip in ["192.168.178.20", "100.64.1.2", "fd00::1"] {
+            assert!(port(ip).open() && !port(ip).everywhere(), "{ip}");
+        }
+        for ip in ["127.0.0.1", "127.0.0.2", "::1"] {
+            assert!(!port(ip).open(), "{ip}");
+        }
     }
 
     #[test]
@@ -296,7 +409,7 @@ mod tests {
     fn parses_inspect_output() {
         let json = r#"[
           {"Name":"/nodered","Config":{"Image":"nodered/node-red","User":"node-red",
-             "Labels":{"com.docker.compose.project.working_dir":"/home/x/cm","com.docker.compose.project.config_files":"/home/x/cm/docker-compose.yml"}},
+             "Labels":{"com.docker.compose.project":"cm","com.docker.compose.service":"nodered","com.docker.compose.project.working_dir":"/home/x/cm","com.docker.compose.project.config_files":"/home/x/cm/docker-compose.yml,/home/x/cm/docker-compose.override.yml"}},
            "HostConfig":{"Privileged":false,"NetworkMode":"cm_default","CapAdd":null},
            "Mounts":[{"Source":"/home/x/data"}],
            "NetworkSettings":{"Ports":{"1880/tcp":[{"HostIp":"0.0.0.0","HostPort":"1890"},{"HostIp":"::","HostPort":"1890"}],"9000/tcp":null}}},
@@ -312,6 +425,9 @@ mod tests {
         assert_eq!(node.open_ports().len(), 1); // IPv4 and IPv6 binding of the same port
         assert_eq!(node.open_ports()[0].local_binding(), "\"127.0.0.1:1890:1880\"");
         assert_eq!(node.compose_file, "/home/x/cm/docker-compose.yml");
+        assert_eq!(node.compose.project, "cm");
+        assert_eq!(node.compose.service, "nodered");
+        assert_eq!(node.compose.files, ["/home/x/cm/docker-compose.yml", "/home/x/cm/docker-compose.override.yml"]);
         let admin = &c[1];
         assert!(admin.privileged && admin.host_network && admin.docker_socket && admin.runs_as_root());
         assert!(admin.open_ports().is_empty());

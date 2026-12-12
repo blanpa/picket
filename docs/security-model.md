@@ -38,8 +38,9 @@ are removed.
 
 - The copy lives at `/usr/local/libexec/picket-helper` and belongs to root.
 - A polkit rule (`/usr/share/polkit-1/actions/io.github.blanpa.Picket.policy`) names exactly that file.
-  The window asks polkit to start it, and polkit shows the password dialog. The authorisation is kept for a
-  few minutes (`auth_admin_keep`), so a series of actions asks once.
+  The window asks polkit to start it, and polkit shows the password dialog. Every start asks again
+  (`auth_admin`): a kept authorisation would let any program under your account use the helper silently in
+  the minutes after you typed the password.
 - Run as the helper, the binary accepts only these commands: `protocol`, `root-snapshot`, `fw-apply`,
   `capture`, `fix`.
 - Before every use the window checks that the helper exists, belongs to root, is not writable by anyone
@@ -66,8 +67,10 @@ The one moment the copy in your home directory runs as root is the installation 
 
 Some facts are only readable as root: the firewall rules, the process names behind other users' sockets,
 accounts with an empty password, `NOPASSWD` rules in sudoers. `root-snapshot` collects exactly these into
-`/run/picket/privileged.json`, readable by root and your group. The window only trusts a snapshot owned by
-root and ignores it after 24 hours; it disappears on reboot.
+`/run/picket/<your user id>/privileged.json`. The folder belongs to you and nobody else can open it; the file
+in it belongs to root, so no program under your account can forge it. The window only trusts a snapshot
+owned by root and ignores it after 24 hours, or once ufw was changed after it was taken; it disappears on
+reboot.
 
 ### Capture
 

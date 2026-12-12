@@ -21,7 +21,7 @@ pub fn tailscale(_ctx: &Ctx) -> Vec<Finding> {
     let exit: Vec<&str> = peers.iter().filter(|p| p["ExitNode"].as_bool().unwrap_or(false)).filter_map(|p| p["HostName"].as_str()).collect();
     // Key expiry as "YYYY-MM-DD…": compare against today's date as text.
     let expiry = v["Self"]["KeyExpiry"].as_str().unwrap_or("");
-    let soon = util::date("--date=+14 days +%F");
+    let soon = util::format_time(util::now() + 14 * 86400, "+%F");
     let mut f = f
         .detail(format!("Geräte im Tailnet: {} ({online} online)", peers.len()))
         .details(peers.iter().filter_map(|p| {
@@ -64,9 +64,19 @@ pub fn opensnitch(_ctx: &Ctx) -> Vec<Finding> {
     }]
 }
 
-/// Days since something last touched this path.
+/// Days since something last touched this folder or one of the folders in it. restic and borg
+/// keep one cache folder per repository and only write inside it; the cache folder itself keeps
+/// the date it was created.
 fn age(path: std::path::PathBuf) -> Option<u64> {
-    util::age_days(path)
+    let newest = std::fs::read_dir(&path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|e| util::mtime(e.path()))
+        .chain(util::mtime(&path))
+        .max()?;
+    Some(util::now().saturating_sub(newest) / 86400)
 }
 
 pub fn backup(ctx: &Ctx) -> Vec<Finding> {
@@ -86,8 +96,10 @@ pub fn backup(ctx: &Ctx) -> Vec<Finding> {
     }
     if let Some(o) = util::run("gsettings", &["get", "org.gnome.DejaDup", "last-backup"], 5).filter(|o| o.ok) {
         let stamp = o.stdout.trim().trim_matches('\'').to_string();
-        if stamp.len() >= 10 {
-            seen.push((format!("Datensicherungen (Déjà Dup), zuletzt {}", &stamp[..10]), Some(0).filter(|_| stamp[..10] >= *util::date("--date=-7 days +%F"))));
+        if let Some(day) = stamp.get(..10) {
+            // An ISO timestamp such as "2026-01-03T10:15:30.123456Z"; `date` reads it, or at least its day.
+            let days = [stamp.as_str(), day].into_iter().find_map(util::parse_time).map(|t| util::now().saturating_sub(t) / 86400);
+            seen.push((format!("Datensicherungen (Déjà Dup), zuletzt {day}"), days));
         }
     }
     let recent = seen.iter().filter_map(|(_, d)| *d).min();

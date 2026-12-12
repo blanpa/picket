@@ -520,11 +520,21 @@ fn policy_word(conf: &str, key: &str) -> String {
     }
 }
 
+/// ufw rewrites one of these files on `ufw enable`/`disable`, `ufw default` and every rule change.
+const UFW_FILES: [&str; 4] = ["/etc/ufw/ufw.conf", "/etc/default/ufw", "/etc/ufw/user.rules", "/etc/ufw/user6.rules"];
+
+/// The root snapshot, as long as ufw has not been changed since it was taken; its status and rules
+/// would otherwise hide a change made in a terminal for up to a day.
+pub fn ufw_snapshot(privd: Option<&Privileged>) -> Option<&Privileged> {
+    privd.filter(|p| UFW_FILES.iter().filter_map(util::mtime).all(|t| t <= p.created))
+}
+
 /// Current firewall state from the config files plus the optional root snapshot.
 pub fn state(privd: Option<&Privileged>) -> State {
     if crate::demo::enabled() {
         return crate::demo::firewall();
     }
+    let privd = ufw_snapshot(privd);
     let live = privd
         .and_then(|p| p.ufw_status.as_ref())
         .map(|s| s.lines().any(|l| l.trim() == "Status: active"));
