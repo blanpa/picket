@@ -30,10 +30,13 @@ mod gui;
 mod session;
 #[cfg(feature = "gui")]
 mod tray;
+#[cfg(feature = "gui")]
+mod widgets;
 mod model;
 mod net;
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 mod pcap;
+mod persistence;
 mod privileged;
 mod scan;
 mod server;
@@ -547,6 +550,9 @@ fn main() -> ExitCode {
                 Some(list) => {
                     for c in list {
                         let mut flags = Vec::new();
+                        if c.looping() {
+                            flags.push("startet ständig neu");
+                        }
                         if c.privileged {
                             flags.push("privilegiert");
                         }

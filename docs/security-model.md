@@ -115,6 +115,10 @@ network:
 The watcher only searches networks actively that you have searched yourself before, so it never probes a
 café or company network on its own.
 
+The watcher runs under your account and looks at what your account can read. It notices a back door that is
+left in your autostart entries, SSH keys or the list of administrators, but not one that root has hidden in
+the system, and a program that already runs under your account could switch the watcher off.
+
 ## What is stored
 
 | Where | What |

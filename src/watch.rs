@@ -5,6 +5,7 @@
 
 use crate::i18n::tr;
 use crate::model::{Report, Status};
+use crate::persistence::{self, Kind};
 use crate::{checks, devices, history, net, privileged, util};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,6 +45,10 @@ pub struct State {
     /// Older versions stored "dem Netz <subnet> (Router <ip>)".
     #[serde(default)]
     pub attached: Option<BTreeSet<String>>,
+    /// Autostart entries, SSH keys and administrators of the last round, by the place they were
+    /// found in. A place without an entry here has no baseline yet.
+    #[serde(default)]
+    pub persistence: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// What the watcher looks at in one round.
@@ -60,6 +65,7 @@ pub struct Observation {
     /// Every local network the laptop is attached to right now: (network id, description).
     pub attached: Vec<(String, String)>,
     pub firewall_active: bool,
+    pub persistence: Vec<persistence::Place>,
 }
 
 fn event(now: u64, level: &str, title: String, text: String) -> Event {
@@ -161,6 +167,24 @@ pub fn diff(prev: &State, obs: &Observation, now: u64) -> (Vec<Event>, State) {
         }
     }
 
+    // Ways back in: something new that starts by itself, may log in or has administrator rights.
+    let mut persistence = prev.persistence.clone();
+    for place in &obs.persistence {
+        // A place that could not be read keeps its baseline.
+        let Some(entries) = &place.entries else { continue };
+        if let Some(known) = prev.persistence.get(place.id) {
+            for e in entries.iter().filter(|e| !e.own && !known.contains(&e.id)) {
+                events.push(match place.kind {
+                    Kind::Startup if e.odd => event(now, "crit", "Verdächtiger Autostart-Eintrag".into(), format!("Neu oder geändert: {}", e.text)),
+                    Kind::Startup => event(now, "warn", "Neuer Autostart-Eintrag".into(), format!("Neu oder geändert: {}", e.text)),
+                    Kind::SshKey => event(now, "warn", "Neuer SSH-Zugang".into(), format!("Mit diesem Schlüssel kann man sich jetzt an deinem Konto anmelden: {}", e.text)),
+                    Kind::Admin => event(now, "warn", "Neuer Administrator".into(), format!("Dieses Konto kann jetzt das ganze System verändern: {}", e.text)),
+                });
+            }
+        }
+        persistence.insert(place.id.into(), entries.iter().map(|e| e.id.clone()).collect());
+    }
+
     let state = State {
         last_full: prev.last_full,
         findings,
@@ -169,6 +193,7 @@ pub fn diff(prev: &State, obs: &Observation, now: u64) -> (Vec<Event>, State) {
         last_sweep: prev.last_sweep,
         programs: Some(programs),
         attached: Some(attached),
+        persistence,
     };
     (events, state)
 }
@@ -215,6 +240,7 @@ fn observe(report: &Report, snap: &net::NetSnapshot, sweep: bool, firewall_activ
             .map(|n| (n.id.clone(), format!("dem Netz {} (Router {})", n.subnet, n.gateway.clone().unwrap_or_else(|| "unbekannt".into()))))
             .collect(),
         firewall_active,
+        persistence: persistence::places(&util::home()),
         // An accepted finding is no longer urgent.
         findings: report
             .findings
@@ -362,7 +388,43 @@ mod tests {
             programs: BTreeMap::new(),
             attached: vec![],
             firewall_active: true,
+            persistence: vec![],
         }
+    }
+
+    #[test]
+    fn reports_new_ways_in() {
+        use persistence::{Entry, Place};
+        let entry = |id: &str, odd, own| Entry { id: id.into(), text: format!("Eintrag {id}"), odd, own };
+        let with = |places: Vec<(&'static str, Kind, Option<Vec<Entry>>)>| {
+            let mut o = obs(&[], &[], &[]);
+            o.persistence = places.into_iter().map(|(id, kind, entries)| Place { id, kind, entries }).collect();
+            o
+        };
+        let start = || vec![entry("a", false, false)];
+        // State from before this feature existed: baseline, no burst of alerts.
+        let old = State { ports: Some(BTreeSet::new()), ..Default::default() };
+        let (events, base) = diff(&old, &with(vec![("autostart", Kind::Startup, Some(start())), ("ssh", Kind::SshKey, Some(vec![])), ("admins", Kind::Admin, Some(vec![]))]), 1);
+        assert!(events.is_empty());
+
+        let more = || {
+            let mut startup = start();
+            startup.extend([entry("b", false, false), entry("c", true, false), entry("picket", false, true)]);
+            with(vec![("autostart", Kind::Startup, Some(startup)), ("ssh", Kind::SshKey, Some(vec![entry("k", false, false)])), ("admins", Kind::Admin, Some(vec![entry("eve", false, false)]))])
+        };
+        let (events, state) = diff(&base, &more(), 2);
+        let seen: Vec<(&str, &str)> = events.iter().map(|e| (e.level.as_str(), e.title.as_str())).collect();
+        assert_eq!(seen, [("warn", "Neuer Autostart-Eintrag"), ("crit", "Verdächtiger Autostart-Eintrag"), ("warn", "Neuer SSH-Zugang"), ("warn", "Neuer Administrator")]);
+        assert!(events[2].text.ends_with("Eintrag k"));
+        assert!(diff(&state, &more(), 3).0.is_empty());
+
+        // Unreadable for one round: nothing is forgotten, so nothing is reported afterwards.
+        let (events, state) = diff(&state, &with(vec![("ssh", Kind::SshKey, None)]), 4);
+        assert!(events.is_empty());
+        assert!(diff(&state, &more(), 5).0.is_empty());
+        // Removed and added again counts as new.
+        let (_, state) = diff(&state, &with(vec![("ssh", Kind::SshKey, Some(vec![]))]), 6);
+        assert_eq!(diff(&state, &more(), 7).0.len(), 1);
     }
 
     #[test]

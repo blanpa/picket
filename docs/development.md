@@ -24,7 +24,8 @@ Interface text is written in German in the code and translated to English when i
 | File | Role |
 |---|---|
 | `src/main.rs` | command line: every subcommand, including the root helper's |
-| `src/gui.rs` | the GTK4/libadwaita window |
+| `src/gui.rs` | the GTK4/libadwaita window: its pages and what they do |
+| `src/widgets.rs` | the building blocks of those pages (status card, tags, rows, help buttons) and the CSS |
 | `src/graph.rs` | the live connection diagram and the throughput chart (cairo) |
 | `src/session.rs` | what the window has seen since it opened, including closed connections |
 | `src/tray.rs` | the icon in the top bar (StatusNotifierItem and its menu, over GIO's D-Bus) and starting at login |
@@ -40,6 +41,7 @@ Interface text is written in German in the code and translated to English when i
 | `src/fixes.rs`, `src/accept.rs` | one-click fixes / accepted findings |
 | `src/watch.rs`, `src/history.rs` | the background watcher / connections per day |
 | `src/deep.rs` | the deep check |
+| `src/persistence.rs` | autostart entries, SSH keys and administrators, for the deep check, the account checks and the watcher |
 | `src/scan.rs` | ClamAV scans |
 | `src/geo.rs`, `src/blocklist.rs`, `src/osv.rs` | country database, domain blocklist, vulnerability look-up |
 | `src/report.rs` | HTML export |
@@ -60,6 +62,17 @@ Interface text is written in German in the code and translated to English when i
   `gio::spawn_blocking` or a thread; results come back through a future or a channel.
 - **Anything that changes the system** goes through `fwctl::Op` or `fixes::apply`, both of which build
   their commands from validated parts.
+
+### What a page looks like
+
+- **The answer comes first.** A page that has a state starts with a `StatusCard`: one sentence, and the
+  main button. Findings that need attention follow, then the controls, then the remaining checks.
+- **Colour means something.** Red, yellow and green are for states. Everything that only describes uses
+  `fw-quiet`; the zone colours belong to the connections page.
+- **Say things once.** A state is a symbol with a tooltip (`symbol()`), not a symbol and a word. A group
+  does not repeat the title of its page.
+- **One line of explanation** on the page; more goes behind a `help()` button.
+- Lists are narrow, diagrams and tables wide (`page(wide)`). Everything has to work in a window 420 wide.
 
 ## Languages
 
@@ -151,7 +164,7 @@ These environment variables exist for development; none of them is needed in nor
 | `PICKET_DEMO=1` | the window and the terminal show sample data (`src/demo.rs`); actions that change the system are refused |
 | `PICKET_SHOT=<prefix>` | the window visits every page, saves `<prefix>-<page>.png` and quits. It renders only its own window, not the screen, and runs beside an already open Picket. |
 | `PICKET_SHOT_SIZE=1120x820` | window size for that tour |
-| `PICKET_SHOT_TAB=programs` | which tab of the connections page to show (`graph`, `programs`, `ports`) |
+| `PICKET_SHOT_TAB=programs` | which tab of the connections page to show (`graph`, `programs`, `ports`, `checks`) |
 | `PICKET_SHOT_EXPAND=<program>` | which program to open in the list |
 | `PICKET_SHOT_DIALOG=1` | also save a picture of the firewall rule form |
 | `PICKET_PCAP_REPLAY=<file>` | the capture page replays a pcap file instead of starting `tcpdump` |
@@ -171,7 +184,7 @@ PICKET_SHOT=/tmp/shots/a PICKET_SHOT_SIZE=1120x820 \
   PICKET_PCAP_REPLAY=/tmp/sample.pcap ./target/release/picket gui
 
 # the connections page, tall enough for the diagram
-PICKET_SHOT=/tmp/shots/tall PICKET_SHOT_SIZE=1120x1170 ./target/release/picket gui
+PICKET_SHOT=/tmp/shots/tall PICKET_SHOT_SIZE=1120x1150 ./target/release/picket gui
 
 # the list of programs
 PICKET_SHOT=/tmp/shots/prog PICKET_SHOT_SIZE=1120x900 \

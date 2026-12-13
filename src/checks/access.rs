@@ -1,5 +1,6 @@
 use super::Ctx;
 use crate::model::{Category, Finding, Status};
+use crate::persistence;
 use crate::util;
 use std::fs;
 use std::io::Read;
@@ -89,14 +90,7 @@ fn accounts(ctx: &Ctx, out: &mut Vec<Finding>) {
 
     // Admin-equivalent groups
     let group = util::read("/etc/group").unwrap_or_default();
-    let members = |name: &str| -> Vec<String> {
-        group
-            .lines()
-            .find(|l| l.starts_with(&format!("{name}:")))
-            .and_then(|l| l.split(':').nth(3))
-            .map(|m| m.split(',').filter(|x| !x.is_empty()).map(String::from).collect())
-            .unwrap_or_default()
-    };
+    let members = |name: &str| persistence::members(&passwd, &group, name);
     let sudo = members("sudo");
     let docker = members("docker");
     let mut f = Finding::new("acc.admins", CAT, "Administratorrechte")
@@ -192,6 +186,21 @@ fn ssh_server(out: &mut Vec<Finding>) {
             )
     } else {
         f.set(Status::Info, "Der SSH-Server läuft, Anmeldung nur mit Schlüssel.")
+    });
+}
+
+fn authorized_keys(ctx: &Ctx, out: &mut Vec<Finding>) {
+    let f = Finding::new("acc.authkeys", CAT, "SSH-Schlüssel mit Zugang zu diesem Laptop").why(
+        "Wer den passenden privaten Schlüssel hat, kann sich ohne dein Passwort an deinem Konto anmelden, sobald ein SSH-Server läuft. \
+         Angreifer hinterlegen hier gern einen eigenen Schlüssel, weil er auch einen Passwortwechsel übersteht.",
+    );
+    out.push(match persistence::authorized_keys(&ctx.home) {
+        Err(_) => f.set(Status::Unknown, "~/.ssh/authorized_keys konnte nicht gelesen werden."),
+        Ok(keys) if keys.is_empty() => f.set(Status::Ok, "Kein SSH-Schlüssel ist für dein Konto zugelassen."),
+        Ok(keys) => f
+            .set(Status::Info, format!("{} für dein Konto zugelassen.", util::plural(keys.len(), "SSH-Schlüssel ist", "SSH-Schlüssel sind")))
+            .details(keys.into_iter().map(|k| k.text))
+            .fix("Zeilen mit Schlüsseln, die du nicht kennst oder nicht mehr brauchst, aus der Datei löschen.", &["ssh-keygen -lf ~/.ssh/authorized_keys", "nano ~/.ssh/authorized_keys"]),
     });
 }
 
@@ -338,6 +347,7 @@ pub fn check(ctx: &Ctx) -> Vec<Finding> {
     let mut out = Vec::new();
     accounts(ctx, &mut out);
     ssh_server(&mut out);
+    authorized_keys(ctx, &mut out);
     ssh_keys(ctx, &mut out);
     desktop(ctx, &mut out);
     out

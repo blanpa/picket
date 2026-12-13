@@ -4,7 +4,8 @@ A tour of the window, page by page. The interface follows the system language: G
 English everywhere else. This guide uses the English labels. All screenshots show sample data from demo mode.
 
 The sidebar has three sections: **Protection**, **Network** and **Tools**.
-A number next to a page counts its critical findings (red) or warnings (yellow). The menu at the top of the
+A number next to a page counts its critical findings (red) or warnings (yellow). The small `ⓘ` buttons
+hold longer explanations, so that the pages themselves stay short. The menu at the top of the
 sidebar has *check again* (`Ctrl+R`), *save report* (`Ctrl+S`) and *settings* (`Ctrl+,`).
 
 Picket follows the desktop's light or dark style:
@@ -15,17 +16,22 @@ Picket follows the desktop's light or dark style:
 
 ![Overview](screenshots/overview.png)
 
-The five tiles count the findings by severity: **Critical**, **Warnings**, **Unclear** (could not be
-checked), **Notes** and **OK**. Below them, **Needs attention** lists everything critical or worth a warning.
+The card at the top answers the main question: green when everything important is fine, yellow with
+warnings, red as soon as something is critical. Below it:
+
+- **Needs attention** lists everything critical or worth a warning. When there is nothing to do, it is gone.
+- **Recent events** shows the last messages of the watcher, or offers to switch it on.
+- **This laptop**: model, system, kernel and BIOS version.
 
 ### Findings
 
-Every finding is a row you can open. Inside you find:
+Every finding is a row you can open. The symbol in front shows its state: critical, warning, unclear (could
+not be checked), a note, or a green check mark. **Fix …** appears on the row when Picket can apply the remedy
+itself; you see the commands before anything runs. Inside the row you find:
 
 - why it matters,
 - what was actually found on this machine,
 - a recommendation, with commands you can copy,
-- **Fix …**, when Picket can apply the remedy itself. You see the commands before anything runs.
 - **Accept**, for decisions you have made consciously. An accepted finding no longer counts
   or triggers notifications. If the finding changes, for example a fourth open port appears where you
   accepted three, it comes back.
@@ -33,6 +39,8 @@ Every finding is a row you can open. Inside you find:
 A banner at the top appears when some checks need root data (firewall rules, the names of other users'
 processes, the password check). **Unlock** collects it through the system's password dialog; the
 data is kept for 24 hours.
+
+On the other pages, too, findings that need attention come first and the remaining checks last.
 
 ## Protection
 
@@ -77,15 +85,14 @@ passphrase, automatic login and the screen lock.
 
 ![Connections](screenshots/connections.png)
 
-The five tiles count the open connections by where the other side is: Internet, local network, VPN,
-container/VM and the laptop itself. **Click a tile** to show only that destination.
+Four tabs: the live view, the programs, the open ports and the checks.
 
-The chart shows the total throughput of the last two minutes, taken from the kernel's interface counters.
-It includes everything, also UDP and QUIC.
+In the first two, the five tiles count the open connections by where the other side is: Internet, local
+network, VPN, container/VM and the laptop itself. **Click a tile** to show only that destination; the number
+of peers and programs appears when the mouse rests on it.
 
-Three tabs show the same data in different ways:
-
-**Live view.** Programs on the left, remote hosts on the right, one line per pair. Moving dashes
+**Live view.** The chart shows the total throughput of the last two minutes, taken from the kernel's
+interface counters. It includes everything, also UDP and QUIC. Below it, programs on the left, remote hosts on the right, one line per pair. Moving dashes
 mean measured traffic, and they move in the direction the data flows. Hover over a box to highlight its
 connections. Click a **program** to open its list of connections; click a **host** to record its traffic,
 close the connection or block it. A dotted line and a faded box mean the connection has closed.
@@ -101,6 +108,8 @@ Each program with its connections. `→` is outgoing, `←` incoming. The `⋮` 
 **Open ports.** Services waiting for incoming connections and from where they can be
 reached. When the firewall is on and its rules are readable, a port the firewall closes is marked
 *Blocked by the firewall*. Ports published by Docker stay marked as open: Docker bypasses `ufw`.
+
+**Checks.** The findings about the network. A number on the tab means that some need attention.
 
 How long closed connections stay visible is set under *Settings*: not at all, 5 minutes, 30 minutes
 (the default) or until the app is closed.
@@ -122,7 +131,8 @@ A device is marked **New** when it appears after you have searched the network o
 
 ![Capture](screenshots/capture.png)
 
-Records the laptop's packets with `tcpdump`, optionally limited to one remote address, port or protocol.
+Records the laptop's packets with `tcpdump`. **What is recorded** limits it to one interface, remote
+address, port or protocol; with an address filled in, you can also close its connections or block it there.
 The list shows time, direction, program, remote side, protocol, size and a description: the name asked for
 in a DNS query, the server name in a TLS handshake, the first line of an unencrypted HTTP request.
 
@@ -140,6 +150,10 @@ Picket ends, after 15 minutes or after 200,000 packets.
 Running containers with their images, ports and privileges. For a port that is open to the network,
 **Restrict …** rewrites the line in the compose file so the port binds to `127.0.0.1`, shows the change
 first, keeps a backup of the file and recreates the container.
+
+The checks also point out containers that keep restarting, containers whose mounted folders or compose
+file are gone (usually because the project was moved), and stopped containers that will open a port to the
+network when they start again.
 
 **Check images** asks Trivy for known vulnerabilities (critical and high) in the images of the running
 containers.
@@ -164,16 +178,15 @@ list of names and versions is shown before it is sent.
 
 ![History](screenshots/history.png)
 
-What the watcher has reported, and per day which program talked to whom, with data volume, country and
-operator. Recording only happens while the watcher is on.
+**Messages**: what the watcher has reported. **Connections**: per day, which program talked to whom, with
+data volume, country and operator. Recording only happens while the watcher is on.
 
 ### Settings
 
-- **Watcher in the background**: see below.
-- The country database and the domain blocklist: download or refresh them.
-- **Save report**: all findings as an HTML page.
-- **Icon in the top bar** and **Start at login**: see below.
-- Options for the connections page.
+- **In the background**: the watcher, the icon in the top bar and starting at login; see below.
+- **“Connections” page**: live updates, how long closed connections stay visible, host names.
+- **Data and report**: download or refresh the country database and the domain blocklist, and save all
+  findings as an HTML page.
 
 ## The icon in the top bar
 
@@ -200,7 +213,12 @@ minutes. It compares the result with the previous round and sends a desktop noti
 - a port becomes reachable from the network,
 - a new device appears on a network you have searched before,
 - a program connects to the Internet for the first time,
-- the laptop joins a network it has never been on while the firewall is off.
+- the laptop joins a network it has never been on while the firewall is off,
+- a program is set up to start by itself, or an existing entry runs a different command: autostart folder,
+  your systemd units, your crontab. Entries that run something from a temporary folder, and lines in your
+  shell's start files that download code, are reported as critical,
+- an SSH key is allowed to log in to your account (`~/.ssh/authorized_keys`),
+- an account joins a group that can become root (`sudo`, `admin`, `wheel`, `docker`, `lxd`) or has UID 0.
 
 A program reaching a new country, or a new network with the firewall on, is noted in the history without a
 notification. The first round only records the starting point.

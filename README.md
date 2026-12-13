@@ -36,7 +36,8 @@ The interface follows the system language: German on a German system, English ev
   connection, restrict a Docker port to the laptop, apply one-click fixes. You always see the exact command
   first.
 - **Keeps watch in the background.** An optional watcher sends a desktop notification when something
-  changes: a new open port, a new device, a program that goes online for the first time, a new warning.
+  changes: a new open port, a new device, a program that goes online for the first time, a new warning, or a
+  possible back door: a new autostart entry, SSH key or administrator.
 - **Sits in the top bar.** An icon shows whether anything is critical and brings the window back. Picket
   can start with your session, with only that icon.
 - **Digs deeper on request.** Secrets in plain-text files, autostart entries, set-uid files, modified system

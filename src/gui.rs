@@ -8,7 +8,8 @@ use crate::net::{self, Exposure, NetSnapshot, Zone};
 use crate::i18n::tr;
 use crate::scan::{self, ScanInfo, ScanJob};
 use crate::session::{self, Session};
-use crate::{accept, blocklist, capture, checks, deep, devices, docker, fixes, fwctl, geo, graph, helper, history, osv, pcap, privileged, report, tray, util, watch, APP_ID};
+use crate::widgets::{blocks_row, button, card_flow, command_row, fill, group, help, icon_button, info_row, page, slot, symbol, tabs, tag, zone_card, Block, StatusCard, Tone};
+use crate::{accept, blocklist, capture, checks, deep, devices, docker, fixes, fwctl, geo, graph, helper, history, osv, pcap, privileged, report, tray, util, watch, widgets, APP_ID};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use std::cell::{Cell, RefCell};
@@ -17,41 +18,6 @@ use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-
-const CSS: &str = "
-.fw-stat { padding: 14px 16px; }
-.fw-cards > flowboxchild { padding: 0; }
-.fw-cards > flowboxchild:hover, .fw-cards > flowboxchild:focus { background: none; outline: none; }
-.fw-clickable > flowboxchild:hover .card { background-color: alpha(currentColor, 0.09); }
-.fw-stat.fw-selected { box-shadow: inset 0 0 0 2px @accent_color; }
-.fw-stat .fw-number { font-size: 26pt; font-weight: 800; }
-.fw-tag { padding: 2px 10px; border-radius: 99px; font-size: 0.82em; font-weight: 700; }
-.fw-tag.error { color: @error_color; background: alpha(@error_color, 0.14); }
-.fw-tag.warning { color: @warning_color; background: alpha(@warning_color, 0.16); }
-.fw-tag.success { color: @success_color; background: alpha(@success_color, 0.14); }
-.fw-tag.accent { color: @accent_color; background: alpha(@accent_color, 0.14); }
-.fw-unknown, .fw-z-internet { color: #9141ac; }
-.fw-tag.fw-unknown, .fw-tag.fw-z-internet { background: alpha(#9141ac, 0.16); }
-.fw-z-lan { color: #1c8f96; }
-.fw-tag.fw-z-lan { background: alpha(#1c8f96, 0.16); }
-.fw-z-vpn { color: #3584e4; }
-.fw-tag.fw-z-vpn { background: alpha(#3584e4, 0.16); }
-.fw-z-container { color: #a5732a; }
-.fw-tag.fw-z-container { background: alpha(#a5732a, 0.18); }
-.fw-z-loopback { color: alpha(currentColor, 0.65); }
-.fw-tag.fw-z-loopback { background: alpha(currentColor, 0.10); }
-.fw-dark .fw-unknown, .fw-dark .fw-z-internet { color: #dc8add; }
-.fw-dark .fw-tag.fw-unknown, .fw-dark .fw-tag.fw-z-internet { background: alpha(#dc8add, 0.18); }
-.fw-dark .fw-z-lan { color: #5fd3d9; }
-.fw-dark .fw-tag.fw-z-lan { background: alpha(#5fd3d9, 0.16); }
-.fw-dark .fw-z-vpn { color: #99c1f1; }
-.fw-dark .fw-tag.fw-z-vpn { background: alpha(#99c1f1, 0.16); }
-.fw-dark .fw-z-container { color: #e6c07b; }
-.fw-dark .fw-tag.fw-z-container { background: alpha(#e6c07b, 0.16); }
-.fw-badge { min-width: 18px; padding: 0 6px; border-radius: 99px; font-size: 0.8em; font-weight: 700; }
-.fw-badge.error { color: white; background: @error_bg_color; }
-.fw-badge.warning { color: black; background: @warning_bg_color; }
-";
 
 /// (stack name, title, icon, category, sidebar section)
 const PAGES: [(&str, &str, &str, Option<Category>, &str); 13] = [
@@ -64,7 +30,7 @@ const PAGES: [(&str, &str, &str, Option<Category>, &str); 13] = [
     ("network", "Verbindungen", "network-workgroup-symbolic", Some(Category::Network), "Netzwerk"),
     ("devices", "Geräte im Netz", "network-wired-symbolic", None, "Netzwerk"),
     ("capture", "Mitschnitt", "media-record-symbolic", None, "Netzwerk"),
-    ("docker", "Docker", "application-x-executable-symbolic", Some(Category::Docker), "Netzwerk"),
+    ("docker", "Docker", "package-x-generic-symbolic", Some(Category::Docker), "Netzwerk"),
     ("deep", "Tiefenprüfung", "system-search-symbolic", None, "Werkzeuge"),
     ("history", "Verlauf", "document-open-recent-symbolic", None, "Werkzeuge"),
     ("settings", "Einstellungen", "preferences-system-symbolic", None, "Werkzeuge"),
@@ -75,13 +41,13 @@ const ZONES: [(Zone, &str, &str, &str); 5] = [
     (Zone::Lan, "Lokales Netz", "Router, NAS, Drucker, andere Geräte", "fw-z-lan"),
     (Zone::Vpn, "VPN", "Tailscale, WireGuard & Co.", "fw-z-vpn"),
     (Zone::Container, "Container / VM", "Docker, virtuelle Maschinen", "fw-z-container"),
-    (Zone::Loopback, "Nur dieser Rechner", "Programme untereinander", "fw-z-loopback"),
+    (Zone::Loopback, "Nur dieser Rechner", "Programme untereinander", "fw-quiet"),
 ];
 
 static NO_NAMES: std::sync::LazyLock<HashMap<String, Option<String>>> = std::sync::LazyLock::new(HashMap::new);
 
 fn zone_meta(z: Zone) -> (&'static str, &'static str) {
-    ZONES.iter().find(|m| m.0 == z).map(|m| (m.1, m.3)).unwrap_or(("?", "fw-z-loopback"))
+    ZONES.iter().find(|m| m.0 == z).map(|m| (m.1, m.3)).unwrap_or(("?", "fw-quiet"))
 }
 
 fn status_style(s: Status) -> (&'static str, &'static str, &'static str) {
@@ -89,7 +55,7 @@ fn status_style(s: Status) -> (&'static str, &'static str, &'static str) {
         Status::Crit => ("dialog-error-symbolic", "error", "Kritisch"),
         Status::Warn => ("dialog-warning-symbolic", "warning", "Warnung"),
         Status::Unknown => ("dialog-question-symbolic", "fw-unknown", "Unklar"),
-        Status::Info => ("dialog-information-symbolic", "accent", "Hinweis"),
+        Status::Info => ("dialog-information-symbolic", "fw-quiet", "Hinweis"),
         Status::Ok => ("object-select-symbolic", "success", "OK"),
     }
 }
@@ -120,61 +86,22 @@ fn string_list(items: &[&str]) -> gtk::StringList {
 }
 
 fn clock(epoch: u64) -> String {
-    glib::DateTime::from_unix_local(epoch as i64)
-        .ok()
-        .and_then(|d| d.format("%H:%M").ok())
-        .map(|s| s.to_string())
-        .unwrap_or_default()
+    clock_fmt(epoch, "%H:%M")
 }
 
-// ------------------------------------------------------------------ widgets
-
-fn tag(text: &str, css: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(tr(text).as_str()));
-    l.add_css_class("fw-tag");
-    l.add_css_class(css);
-    l.set_valign(gtk::Align::Center);
-    l
-}
-
-/// A full-width text block inside an expander row.
-fn text_row(text: &str, classes: &[&str], selectable: bool) -> gtk::ListBoxRow {
-    let label = gtk::Label::builder()
-        .label(tr(text).as_str())
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .xalign(0.0)
-        .selectable(selectable)
-        .margin_top(10)
-        .margin_bottom(10)
-        .margin_start(14)
-        .margin_end(14)
-        .build();
-    for c in classes {
-        label.add_css_class(c);
+/// "Heute 12:17", "Gestern 08:02", "09.12. 17:40".
+fn day_and_time(epoch: u64, now: u64) -> String {
+    let day = |t: u64| clock_fmt(t, "%F");
+    if day(epoch) == day(now) {
+        format!("Heute {}", clock(epoch))
+    } else if day(epoch) == day(now.saturating_sub(86_400)) {
+        format!("Gestern {}", clock(epoch))
+    } else {
+        clock_fmt(epoch, "%d.%m. %H:%M")
     }
-    gtk::ListBoxRow::builder().child(&label).activatable(false).selectable(false).build()
 }
 
-fn command_row(cmd: &str, toasts: &adw::ToastOverlay) -> adw::ActionRow {
-    let row = adw::ActionRow::new();
-    row.set_use_markup(false);
-    row.set_title(tr(cmd).as_str());
-    row.set_title_lines(0);
-    row.add_css_class("monospace");
-    let btn = gtk::Button::from_icon_name("edit-copy-symbolic");
-    btn.add_css_class("flat");
-    btn.set_valign(gtk::Align::Center);
-    btn.set_tooltip_text(Some(tr("Befehl kopieren").as_str()));
-    let (cmd, toasts) = (cmd.to_string(), toasts.clone());
-    btn.connect_clicked(move |b| {
-        b.clipboard().set_text(&cmd);
-        toasts.add_toast(adw::Toast::new(tr("Befehl in die Zwischenablage kopiert").as_str()));
-    });
-    row.add_suffix(&btn);
-    row.set_activatable_widget(Some(&btn));
-    row
-}
+// ---------------------------------------------------------------- findings
 
 /// What the buttons inside a finding do.
 struct RowActions {
@@ -185,134 +112,108 @@ struct RowActions {
 }
 
 fn finding_row(f: &Finding, toasts: &adw::ToastOverlay, actions: Option<&RowActions>) -> adw::ExpanderRow {
-    let (icon, css, label) = if f.accepted { ("object-select-symbolic", "fw-z-loopback", "Akzeptiert") } else { status_style(f.status) };
+    let (icon, css, label) = if f.accepted { ("object-select-symbolic", "fw-quiet", "Akzeptiert") } else { status_style(f.status) };
     let row = adw::ExpanderRow::new();
     row.set_use_markup(false);
     row.set_title(tr(&f.title).as_str());
     row.set_subtitle(tr(&f.summary).as_str());
-    let img = gtk::Image::from_icon_name(icon);
-    img.add_css_class(css);
-    row.add_prefix(&img);
-    row.add_suffix(&tag(label, css));
-    if !f.why.is_empty() {
-        row.add_row(&text_row(&f.why, &[], false));
+    row.add_prefix(&symbol(icon, css, label));
+
+    let urgent = matches!(f.status, Status::Crit | Status::Warn | Status::Unknown);
+    let fixable = !f.accepted && matches!(f.status, Status::Crit | Status::Warn) && (f.id == "fw.active" || fixes::for_finding(&f.id).is_some());
+    // Suffixes are packed from the right.
+    if let (true, Some(on_fix)) = (fixable, actions.map(|a| &a.fix)) {
+        let btn = button("Beheben …");
+        btn.set_tooltip_text(Some(tr("Du siehst vorher, was genau ausgeführt wird.").as_str()));
+        let (on_fix, id) = (on_fix.clone(), f.id.clone());
+        btn.connect_clicked(move |_| on_fix(id.clone()));
+        row.add_suffix(&btn);
     }
-    if !f.details.is_empty() {
-        row.add_row(&text_row(&f.details.join("\n"), &["monospace", "caption"], true));
+    // The symbol tells the usual states apart; a word is for the ones that must not be missed.
+    if f.accepted || matches!(f.status, Status::Crit | Status::Unknown) {
+        row.add_suffix(&tag(label, css));
     }
-    if !f.fix.is_empty() {
-        row.add_row(&text_row(&format!("Empfehlung: {}", f.fix), &["heading"], false));
+
+    let details = f.details.join("\n");
+    let blocks: Vec<Block> = [("Warum das wichtig ist", &f.why, false), ("Gefunden", &details, true), ("Empfehlung", &f.fix, false)]
+        .into_iter()
+        .filter(|(_, text, _)| !text.is_empty())
+        .map(|(heading, text, raw)| Block { heading, text, raw })
+        .collect();
+    if !blocks.is_empty() {
+        row.add_row(&blocks_row(&blocks));
     }
     for c in &f.commands {
         row.add_row(&command_row(c, toasts));
     }
-    let urgent = matches!(f.status, Status::Crit | Status::Warn | Status::Unknown);
-    let fixable = !f.accepted && matches!(f.status, Status::Crit | Status::Warn) && (f.id == "fw.active" || fixes::for_finding(&f.id).is_some());
     if let (true, Some(actions)) = (urgent, actions) {
         // A conscious decision should not nag forever.
-        let (title, subtitle, button) = if f.accepted {
+        let (title, subtitle, label) = if f.accepted {
             ("Akzeptiert", "Zählt und meldet nicht mehr, solange sich der Befund nicht ändert.", "Wieder melden")
         } else {
             ("Bewusst so lassen", "Zählt und meldet dann nicht mehr – bis sich der Befund ändert.", "Akzeptieren")
         };
         let accept_row = info_row(title, subtitle);
-        let btn = gtk::Button::with_label(tr(button).as_str());
-        btn.set_valign(gtk::Align::Center);
+        let btn = button(label);
         let (accept, id, summary) = (actions.accept.clone(), f.id.clone(), (!f.accepted).then(|| f.summary.clone()));
         btn.connect_clicked(move |_| accept(id.clone(), summary.clone()));
         accept_row.add_suffix(&btn);
         row.add_row(&accept_row);
     }
-    if let (true, Some(on_fix)) = (fixable, actions.map(|a| &a.fix)) {
-        let fix_row = info_row("Automatisch beheben", "Du siehst vorher, was genau ausgeführt wird.");
-        let btn = gtk::Button::with_label(tr("Beheben …").as_str());
-        btn.add_css_class("suggested-action");
-        btn.set_valign(gtk::Align::Center);
-        let (on_fix, id) = (on_fix.clone(), f.id.clone());
-        btn.connect_clicked(move |_| on_fix(id.clone()));
-        fix_row.add_suffix(&btn);
-        row.add_row(&fix_row);
-    }
-    if f.why.is_empty() && f.details.is_empty() && f.fix.is_empty() && !fixable && !(urgent && actions.is_some()) {
+    if blocks.is_empty() && f.commands.is_empty() && !(urgent && actions.is_some()) {
         row.set_enable_expansion(false);
     }
     row
 }
 
-fn info_row(title: &str, subtitle: &str) -> adw::ActionRow {
-    let row = adw::ActionRow::new();
-    row.set_use_markup(false);
-    row.set_title(tr(title).as_str());
-    row.set_subtitle(tr(subtitle).as_str());
+/// Counted in the sidebar and shown first on every page.
+fn needs_action(f: &Finding) -> bool {
+    !f.accepted && matches!(f.status, Status::Crit | Status::Warn)
+}
+
+/// A message of the watcher.
+fn event_row(e: &watch::Event, now: u64) -> adw::ActionRow {
+    let (icon, css, meaning) = match e.level.as_str() {
+        "crit" => status_style(Status::Crit),
+        "warn" => status_style(Status::Warn),
+        "ok" => status_style(Status::Ok),
+        _ => status_style(Status::Info),
+    };
+    let row = info_row(&e.title, &e.text);
+    row.add_prefix(&symbol(icon, css, meaning));
+    let time = gtk::Label::new(Some(tr(&day_and_time(e.time, now)).as_str()));
+    time.add_css_class("dim-label");
+    time.add_css_class("caption");
+    row.add_suffix(&time);
     row
 }
 
-struct StatCard {
-    root: gtk::Box,
-    number: gtk::Label,
-    sub: gtk::Label,
-}
-
-/// A row of stat cards that wraps onto several lines in a narrow window.
-fn card_flow() -> gtk::FlowBox {
-    let flow = gtk::FlowBox::builder()
-        .selection_mode(gtk::SelectionMode::None)
-        .homogeneous(true)
-        .column_spacing(6)
-        .row_spacing(6)
-        .min_children_per_line(2)
-        .max_children_per_line(5)
-        .build();
-    flow.add_css_class("fw-cards");
-    flow
-}
-
-fn stat_card(caption: &str, css: &str) -> StatCard {
-    let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    root.add_css_class("card");
-    root.add_css_class("fw-stat");
-    let number = gtk::Label::builder().label(tr("–").as_str()).xalign(0.0).build();
-    number.add_css_class("fw-number");
-    number.add_css_class(css);
-    let cap = gtk::Label::builder().label(tr(caption).as_str()).xalign(0.0).wrap(true).max_width_chars(12).build();
-    cap.add_css_class("heading");
-    // A small natural width lets five cards share one line in a normal window.
-    let sub = gtk::Label::builder().xalign(0.0).wrap(true).max_width_chars(15).build();
-    sub.add_css_class("caption");
-    sub.add_css_class("dim-label");
-    sub.set_visible(false);
-    root.append(&number);
-    root.append(&cap);
-    root.append(&sub);
-    StatCard { root, number, sub }
-}
-
-/// A scrolling page of preference groups, wider than AdwPreferencesPage allows.
-struct Page {
-    scroller: gtk::ScrolledWindow,
-    body: gtk::Box,
-}
-
-fn page() -> Page {
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 24);
-    body.set_margin_top(24);
-    body.set_margin_bottom(32);
-    body.set_margin_start(16);
-    body.set_margin_end(16);
-    let clamp = adw::Clamp::builder().maximum_size(1160).tightening_threshold(760).child(&body).build();
-    let scroller = gtk::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk::PolicyType::Never)
-        .vexpand(true)
-        .child(&clamp)
-        .build();
-    Page { scroller, body }
-}
-
-fn group(title: &str, description: Option<&str>) -> adw::PreferencesGroup {
-    let g = adw::PreferencesGroup::new();
-    g.set_title(tr(title).as_str());
-    g.set_description(description.map(tr).as_deref());
-    g
+/// The symbol for a device, guessed from its name; the manufacturer alone says too little.
+fn device_icon(d: &devices::Device, wireless: bool) -> &'static str {
+    const KINDS: [(&[&str], &str); 5] = [
+        (&["drucker", "printer", "laserjet", "officejet", "brother", "epson", "canon"], "printer-symbolic"),
+        (&["tv-", "-tv", "smarttv", "fernseher", "chromecast", "bravia", "firetv", "appletv"], "video-display-symbolic"),
+        (&["nas", "diskstation", "synology", "qnap"], "drive-multidisk-symbolic"),
+        (&["iphone", "ipad", "pixel", "galaxy", "android", "phone", "handy"], "phone-symbolic"),
+        (&["laptop", "desktop", "macbook", "thinkpad", "notebook", "-pc", "pc-"], "computer-symbolic"),
+    ];
+    if d.is_gateway {
+        return "network-server-symbolic";
+    }
+    if d.is_self {
+        return "computer-symbolic";
+    }
+    let name = format!("{} {} {}", d.title(), d.hostname.as_deref().unwrap_or(""), d.vendor.as_deref().unwrap_or("")).to_lowercase();
+    if let Some((_, icon)) = KINDS.iter().find(|(words, _)| words.iter().any(|w| name.contains(w))) {
+        return icon;
+    }
+    if d.random_mac {
+        "phone-symbolic" // phones change their address to avoid being tracked
+    } else if wireless {
+        "network-wireless-symbolic"
+    } else {
+        "network-wired-symbolic"
+    }
 }
 
 /// Turn a decoded packet into a list row. Returns None for traffic that never
@@ -374,18 +275,19 @@ fn capture_row(
 // ----------------------------------------------------------------------- UI
 
 struct NetView {
-    cards: Vec<(Zone, gtk::Label, gtk::Label, gtk::Box)>,
+    cards: Vec<(Zone, gtk::Label, gtk::Box)>,
     /// Zone chosen by clicking a card; None shows everything that leaves the laptop.
     zone: Cell<Option<Zone>>,
-    /// Live-Bild / Programme / Offene Ports
+    /// Live-Bild / Programme / Offene Ports / Prüfungen
     tabs: gtk::Stack,
+    /// The box with the findings in the last tab.
+    checks: gtk::Box,
     /// Everything seen since the window opened, including closed connections.
     session: RefCell<Session>,
     traffic: graph::Throughput,
     /// How long closed connections stay visible.
     keep: adw::ComboRow,
     ticks: Cell<u32>,
-    stamp: gtk::Label,
     live: adw::SwitchRow,
     resolve: adw::SwitchRow,
     show_local: adw::SwitchRow,
@@ -402,7 +304,7 @@ struct NetView {
 }
 
 struct FwView {
-    status: adw::ActionRow,
+    status: StatusCard,
     toggle: gtk::Button,
     policy: adw::ComboRow,
     add: gtk::Button,
@@ -462,11 +364,17 @@ struct CapView {
     host: adw::EntryRow,
     port: adw::EntryRow,
     proto: adw::ComboRow,
-    status: adw::ActionRow,
+    /// Folds the four choices above away and says in one line what they are set to.
+    filter: adw::ExpanderRow,
+    status: StatusCard,
     button: gtk::Button,
     save: gtk::Button,
+    /// What can be done about the one address in the filter; hidden without one.
+    host_row: adw::ActionRow,
     block: gtk::Button,
     disconnect: gtk::Button,
+    /// "empty" or "list".
+    list: gtk::Stack,
     store: gio::ListStore,
     search: gtk::SearchEntry,
     talk: RefCell<HashMap<String, Talk>>,
@@ -514,9 +422,8 @@ struct HistView {
 }
 
 struct DeepView {
-    status: adw::ActionRow,
+    status: StatusCard,
     button: gtk::Button,
-    spinner: gtk::Spinner,
     cve: adw::ActionRow,
     cve_button: gtk::Button,
     results: adw::PreferencesGroup,
@@ -529,11 +436,18 @@ struct ScanView {
     targets: Vec<scan::Target>,
     group: adw::PreferencesGroup,
     target: adw::ComboRow,
-    status: adw::ActionRow,
-    spinner: gtk::Spinner,
+    status: StatusCard,
     button: gtk::Button,
     found_rows: RefCell<Vec<gtk::Widget>>,
     available: bool,
+}
+
+struct Overview {
+    status: StatusCard,
+    todo: gtk::Box,
+    /// The latest messages of the watcher, or the offer to switch it on.
+    recent: gtk::Box,
+    device: adw::ActionRow,
 }
 
 pub struct Ui {
@@ -544,13 +458,11 @@ pub struct Ui {
     banner: adw::Banner,
     refresh_btn: gtk::Button,
     spinner: gtk::Spinner,
-    stamp: gtk::Label,
     badges: Vec<(Category, gtk::Label)>,
-    counts: Vec<(Status, gtk::Label)>,
-    device: [adw::ActionRow; 4],
-    pages: HashMap<&'static str, gtk::Box>,
-    /// Groups that are rebuilt for every report (findings per page).
-    dynamic: RefCell<Vec<(gtk::Box, adw::PreferencesGroup)>>,
+    overview: Overview,
+    /// Per page with checks: the box for what needs attention and the one for the rest.
+    /// Both are refilled with every report.
+    findings: HashMap<&'static str, (gtk::Box, gtk::Box)>,
     net: NetView,
     graph: graph::Graph,
     fw: FwView,
@@ -629,10 +541,7 @@ impl Ui {
         refresh_btn.set_tooltip_text(Some(tr("Neu prüfen").as_str()));
         header.pack_start(&refresh_btn);
         let spinner = gtk::Spinner::new();
-        let stamp = gtk::Label::new(None);
-        stamp.add_css_class("dim-label");
-        header.pack_end(&stamp);
-        header.pack_end(&spinner);
+        header.pack_start(&spinner);
         let banner = adw::Banner::new(tr("Einige Prüfungen brauchen Administratorrechte (Firewall-Regeln, Prozessnamen, Passwortprüfung)").as_str());
         banner.set_button_label(Some(tr("Freischalten").as_str()));
         let content_view = adw::ToolbarView::new();
@@ -650,177 +559,156 @@ impl Ui {
         // ---- pages
         let mut pages = HashMap::new();
         for (name, ..) in PAGES {
-            let p = page();
+            let p = page(matches!(name, "network" | "capture"));
             stack.add_named(&p.scroller, Some(name));
             pages.insert(name, p.body);
         }
 
+        // Findings have two places on a page: what needs attention right at the top, where the
+        // number in the sidebar leads, and the rest at the bottom.
+        let mut findings = HashMap::new();
+        for (name, _, _, cat, _) in PAGES {
+            if cat.is_some() {
+                findings.insert(name, (slot(), slot()));
+            }
+        }
+        let urgent_on = |name: &str| findings[name].0.clone();
+
         // overview
-        let overview = &pages["overview"];
-        let cards = card_flow();
-        let mut counts = Vec::new();
-        for (status, caption) in [
-            (Status::Crit, "Kritisch"),
-            (Status::Warn, "Warnungen"),
-            (Status::Unknown, "Unklar"),
-            (Status::Info, "Hinweise"),
-            (Status::Ok, "In Ordnung"),
-        ] {
-            let c = stat_card(caption, status_style(status).1);
-            cards.append(&c.root);
-            counts.push((status, c.number));
+        let overview = Overview {
+            status: StatusCard::new("security-high-symbolic", "Der Laptop wird geprüft …", "Das dauert ein paar Sekunden."),
+            todo: slot(),
+            recent: slot(),
+            device: info_row("…", ""),
+        };
+        overview.status.set_busy(true);
+        overview.device.add_prefix(&symbol("computer-symbolic", "fw-quiet", ""));
+        overview.device.set_subtitle_selectable(true);
+        let device_group = group("Dieser Laptop", None);
+        device_group.add(&overview.device);
+        for part in [&overview.status.root, &overview.todo, &overview.recent] {
+            pages["overview"].append(part);
         }
-        overview.append(&cards);
-        let device_group = group("Gerät", None);
-        let device = [
-            info_row("Modell", "…"),
-            info_row("System", "…"),
-            info_row("Kernel", "…"),
-            info_row("BIOS", "…"),
-        ];
-        for r in &device {
-            r.add_css_class("property");
-            device_group.add(r);
-        }
-        overview.append(&device_group);
+        pages["overview"].append(&device_group);
 
-        let settings = group("Wächter und Zusatzdaten", None);
-        let watch_row = adw::SwitchRow::new();
-        watch_row.set_title(tr("Wächter im Hintergrund").as_str());
-        watch_row.set_subtitle(tr("Prüft alle 5 Minuten und meldet nur Änderungen: neues Gerät, neuer offener Port, neue Warnung").as_str());
-        let geo_row = info_row("Länder und Anbieter der Gegenstellen", "…");
-        let geo_btn = gtk::Button::with_label(tr("Neu laden").as_str());
-        geo_btn.set_valign(gtk::Align::Center);
-        geo_row.add_suffix(&geo_btn);
-        let block_row = info_row("Sperrliste für Werbung, Tracker und Schadseiten", "…");
-        let block_btn = gtk::Button::with_label(tr("Neu laden").as_str());
-        block_btn.set_valign(gtk::Align::Center);
-        block_row.add_suffix(&block_btn);
-        let export_row = info_row("Bericht speichern", "Alle Befunde als HTML-Datei, z. B. zum Ausdrucken oder Vergleichen");
-        let export_btn = gtk::Button::with_label(tr("Speichern …").as_str());
-        export_btn.set_valign(gtk::Align::Center);
-        export_row.add_suffix(&export_btn);
-        for row in [watch_row.upcast_ref::<gtk::Widget>(), geo_row.upcast_ref(), block_row.upcast_ref(), export_row.upcast_ref()] {
-            settings.add(row);
-        }
-        pages["settings"].append(&settings);
-
-        let tray_row = adw::SwitchRow::new();
-        tray_row.set_title(tr("Symbol in der oberen Leiste").as_str());
-        tray_row.set_subtitle(tr("Zeigt, ob etwas kritisch ist. Picket läuft dann weiter, wenn das Fenster geschlossen wird; „Beenden“ im Menü des Symbols schließt es ganz.").as_str());
+        // settings
+        let switch_row = |title: &str, subtitle: &str| {
+            let row = adw::SwitchRow::new();
+            row.set_title(tr(title).as_str());
+            row.set_subtitle(tr(subtitle).as_str());
+            row
+        };
+        let button_row = |title: &str, subtitle: &str, label: &str| {
+            let (row, btn) = (info_row(title, subtitle), button(label));
+            row.add_suffix(&btn);
+            (row, btn)
+        };
+        let watch_row = switch_row("Wächter im Hintergrund", "Prüft alle 5 Minuten und meldet Änderungen: neue Geräte, offene Ports, Warnungen und mögliche Hintertüren");
+        let tray_row = switch_row(
+            "Symbol in der oberen Leiste",
+            "Zeigt, ob etwas kritisch ist. Picket läuft dann weiter, wenn das Fenster geschlossen wird; „Beenden“ im Menü des Symbols schließt es ganz.",
+        );
         tray_row.set_active(tray::enabled());
-        let autostart_row = adw::SwitchRow::new();
-        autostart_row.set_title(tr("Beim Anmelden starten").as_str());
-        autostart_row.set_subtitle(tr("Ohne Fenster, nur mit dem Symbol in der Leiste").as_str());
+        let autostart_row = switch_row("Beim Anmelden starten", "Ohne Fenster, nur mit dem Symbol in der Leiste");
         autostart_row.set_active(tray::autostart());
         autostart_row.set_sensitive(tray::enabled());
         let background = group("Im Hintergrund", None);
-        background.add(&tray_row);
-        background.add(&autostart_row);
+        for row in [&watch_row, &tray_row, &autostart_row] {
+            background.add(row);
+        }
         pages["settings"].append(&background);
 
+        let (geo_row, geo_btn) = button_row("Länder und Anbieter der Gegenstellen", "…", "Neu laden");
+        let (block_row, block_btn) = button_row("Sperrliste für Werbung, Tracker und Schadseiten", "…", "Neu laden");
+        let (export_row, export_btn) = button_row("Bericht speichern", "Alle Befunde als HTML-Datei, z. B. zum Ausdrucken oder Vergleichen", "Speichern …");
+
         // docker
-        let docker_group = group("Laufende Container", Some("Aufklappen zeigt die Ports. Offene Ports lassen sich mit der angezeigten Zeile auf den Laptop beschränken."));
-        pages["docker"].append(&docker_group);
-        let docker_scans = group(
-            "Bekannte Lücken in den Images",
-            Some("Prüft die Images der laufenden Container mit Trivy auf bekannte Lücken (kritisch und hoch). Der erste Lauf lädt die Lücken-Datenbank."),
-        );
-        let docker_scan_button = gtk::Button::builder().label(tr("Images prüfen").as_str()).valign(gtk::Align::Center).build();
+        let docker_group = group("Laufende Container", Some("Aufklappen zeigt Ports und Compose-Datei."));
+        let docker_scans = group("Bekannte Lücken in den Images", Some("Sucht mit Trivy nach kritischen und hohen Lücken. Der erste Lauf lädt die Lücken-Datenbank."));
+        let docker_scan_button = button("Images prüfen");
         docker_scans.set_header_suffix(Some(&docker_scan_button));
-        pages["docker"].append(&docker_scans);
+        let dockerp = &pages["docker"];
+        dockerp.append(&urgent_on("docker"));
+        dockerp.append(&docker_group);
+        dockerp.append(&docker_scans);
 
         // history
-        let histp = pages["history"].clone();
-        let hist_events = group("Meldungen des Wächters", Some("Was sich geändert hat, neueste zuerst."));
-        histp.append(&hist_events);
-        let hist_conns = group(
-            "Verbindungen pro Tag",
-            Some("Der Wächter notiert alle 5 Minuten die offenen Verbindungen. Kurze Verbindungen dazwischen fehlen; die Datenmenge ist ein Mindestwert (nur TCP)."),
-        );
+        let hist_events = group("", Some("Was sich geändert hat, neueste zuerst."));
+        let hist_conns = group("", Some("Welches Programm mit wem verbunden war."));
+        hist_conns.set_header_suffix(Some(&help(
+            "Der Wächter notiert alle 5 Minuten die offenen Verbindungen. Kurze Verbindungen dazwischen fehlen; die Datenmenge ist ein Mindestwert (nur TCP).",
+        )));
         let hist_day = adw::ComboRow::new();
         hist_day.set_title(tr("Tag").as_str());
         hist_conns.add(&hist_day);
-        histp.append(&hist_conns);
+        let hist_tabs = gtk::Stack::new();
+        hist_tabs.set_vhomogeneous(false);
+        hist_tabs.add_titled(&hist_events, Some("events"), tr("Meldungen").as_str());
+        hist_tabs.add_titled(&hist_conns, Some("connections"), tr("Verbindungen").as_str());
+        pages["history"].append(&tabs(&hist_tabs));
+        pages["history"].append(&hist_tabs);
 
         // deep check
-        let deepp = pages["deep"].clone();
-        let deep_group = group(
-            "Tiefenprüfung",
-            Some("Sucht Zugangsdaten im persönlichen Ordner, prüft Autostart-Einträge, set-uid-Dateien und die Prüfsummen der Systemprogramme und führt ein Lynis-Audit aus. Liest nur; dauert einige Minuten."),
+        let deep_status = StatusCard::new(
+            "system-search-symbolic",
+            "Gründlich nachsehen",
+            "Zugangsdaten in Klartextdateien, Autostart, set-uid-Dateien, veränderte Systemprogramme und ein Lynis-Audit. Liest nur; dauert einige Minuten.",
         );
-        let deep_status = info_row("Bereit", "Noch nicht gelaufen.");
-        let deep_spinner = gtk::Spinner::new();
-        deep_spinner.set_visible(false);
-        deep_status.add_prefix(&deep_spinner);
-        let deep_button = gtk::Button::with_label(tr("Prüfung starten").as_str());
+        let deep_button = button("Prüfung starten");
         deep_button.add_css_class("suggested-action");
-        deep_button.set_valign(gtk::Align::Center);
-        deep_status.add_suffix(&deep_button);
-        let cve_row = info_row("Bekannte Lücken online abgleichen", "Fragt osv.dev nach Lücken in Programmen, die mit cargo, pip oder npm installiert wurden.");
-        let cve_button = gtk::Button::with_label(tr("Abgleichen …").as_str());
-        cve_button.set_valign(gtk::Align::Center);
-        cve_row.add_suffix(&cve_button);
-        deep_group.add(&deep_status);
+        deep_status.add_action(&deep_button);
+        let (cve_row, cve_button) = button_row("Bekannte Lücken online abgleichen", "Fragt osv.dev nach Lücken in Programmen, die mit cargo, pip oder npm installiert wurden.", "Abgleichen …");
+        let deep_group = group("", None);
         deep_group.add(&cve_row);
-        deepp.append(&deep_group);
         let deep_results = group("Ergebnisse", None);
-        deepp.append(&deep_results);
+        deep_results.set_visible(false);
+        pages["deep"].append(&deep_status.root);
+        pages["deep"].append(&deep_results);
+        pages["deep"].append(&deep_group);
 
         // firewall controls
-        let fwp = &pages["firewall"];
-        let fw_group = group(
-            "Firewall",
-            Some("Änderungen werden mit ufw ausgeführt. Vor jeder Änderung siehst du den Befehl und bestätigst mit deinem Passwort."),
-        );
-        let fw_status = info_row("…", "");
-        let fw_toggle = gtk::Button::with_label(tr("Einschalten").as_str());
-        fw_toggle.set_valign(gtk::Align::Center);
-        fw_status.add_suffix(&fw_toggle);
+        let fw_status = StatusCard::new("security-high-symbolic", "…", "");
+        let fw_toggle = button("Einschalten …");
+        fw_status.add_action(&fw_toggle);
+        let fw_rules = group("Regeln", Some("Vor jeder Änderung siehst du den Befehl und bestätigst mit deinem Passwort."));
+        let fw_add = button("Regel hinzufügen …");
+        let fw_rules_head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        fw_rules_head.append(&help("Regeln sind Ausnahmen von der Standardregel und werden mit ufw gesetzt. Von Docker veröffentlichte Ports lassen sich so nicht sperren – Docker umgeht ufw."));
+        fw_rules_head.append(&fw_add);
+        fw_rules.set_header_suffix(Some(&fw_rules_head));
         let fw_policy = adw::ComboRow::new();
-        fw_policy.set_title(tr("Eingehende Verbindungen ohne passende Regel").as_str());
+        fw_policy.set_title(tr("Standardregel").as_str());
+        fw_policy.set_subtitle(tr("Für eingehende Verbindungen, auf die keine andere Regel passt").as_str());
         fw_policy.set_model(Some(&string_list(&["Blockieren (empfohlen)", "Ablehnen", "Erlauben"])));
-        fw_group.add(&fw_status);
-        fw_group.add(&fw_policy);
-        fwp.append(&fw_group);
-        let fw_rules = group(
-            "Regeln",
-            Some("Ausnahmen von der Standardregel. Von Docker veröffentlichte Ports lassen sich so nicht sperren – Docker umgeht ufw."),
-        );
-        let fw_add = gtk::Button::builder().label(tr("Regel hinzufügen").as_str()).valign(gtk::Align::Center).build();
-        fw_add.add_css_class("flat");
-        fw_rules.set_header_suffix(Some(&fw_add));
-        fwp.append(&fw_rules);
-        let fw_domains = group(
-            "Gesperrte Domains",
-            Some("Trägt den Namen in /etc/hosts ein; Programme auf diesem Laptop erreichen ihn dann nicht mehr. Gilt für genau diesen Namen (Unterdomains einzeln) und nicht für Programme mit eigenem verschlüsseltem DNS, etwa Browser mit „sicherem DNS“."),
-        );
+        fw_rules.add(&fw_policy);
+        let fw_domains = group("Gesperrte Domains", Some("Programme auf diesem Laptop erreichen diese Adressen nicht mehr."));
+        fw_domains.set_header_suffix(Some(&help(
+            "Trägt den Namen in /etc/hosts ein. Gilt für genau diesen Namen (Unterdomains einzeln) und nicht für Programme mit eigenem verschlüsseltem DNS, etwa Browser mit „sicherem DNS“.",
+        )));
         let fw_domain_entry = adw::EntryRow::new();
         fw_domain_entry.set_title(tr("Domain sperren, z. B. tracker.example.com").as_str());
         fw_domain_entry.set_show_apply_button(true);
         fw_domains.add(&fw_domain_entry);
+        let fwp = &pages["firewall"];
+        fwp.append(&fw_status.root);
+        fwp.append(&urgent_on("firewall"));
+        fwp.append(&fw_rules);
         fwp.append(&fw_domains);
 
         // devices
         let devp = pages["devices"].clone();
-        let dev_intro = group(
-            "Geräte im lokalen Netz",
-            Some("Gezeigt werden Geräte, mit denen dieser Laptop zuletzt Kontakt hatte. „Netz durchsuchen“ spricht jede Adresse des lokalen Netzes einmal an und findet so auch stille Geräte."),
-        );
+        let dev_intro = group("", Some("Geräte, mit denen dieser Laptop zuletzt Kontakt hatte."));
         let dev_spinner = gtk::Spinner::new();
-        let dev_button = gtk::Button::builder().label(tr("Netz durchsuchen").as_str()).valign(gtk::Align::Center).build();
+        let dev_button = button("Netz durchsuchen");
         let dev_head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         dev_head.append(&dev_spinner);
+        dev_head.append(&help("„Netz durchsuchen“ spricht jede Adresse des lokalen Netzes einmal an und findet so auch stille Geräte. Neue Geräte meldet der Wächter danach von selbst."));
         dev_head.append(&dev_button);
         dev_intro.set_header_suffix(Some(&dev_head));
         devp.append(&dev_intro);
 
         // capture
         let capp = pages["capture"].clone();
-        let cap_group = group(
-            "Mitschnitt",
-            Some("Zeichnet die Pakete dieses Laptops mit tcpdump auf und fragt dafür nach deinem Passwort. Inhalte von HTTPS sind verschlüsselt: Sichtbar sind Gegenstelle, Größe, DNS-Namen und der Servername beim Verbindungsaufbau. Unverschlüsseltes (HTTP, DNS) ist im Klartext lesbar."),
-        );
         let mut cap_ifaces = vec!["any".to_string()];
         cap_ifaces.extend(crate::net::read_ifaces().into_iter().filter(|i| i.kind == Zone::Lan && i.up).map(|i| i.name));
         let mut cap_labels = vec!["Alle Schnittstellen".to_string()];
@@ -835,29 +723,34 @@ impl Ui {
         let cap_proto = adw::ComboRow::new();
         cap_proto.set_title(tr("Protokoll").as_str());
         cap_proto.set_model(Some(&string_list(&["Alle", "TCP", "UDP"])));
-        let cap_status = info_row("Bereit", "Noch kein Mitschnitt in dieser Sitzung.");
-        let cap_button = gtk::Button::with_label(tr("Mitschnitt starten").as_str());
-        cap_button.add_css_class("suggested-action");
-        cap_button.set_valign(gtk::Align::Center);
-        cap_status.add_suffix(&cap_button);
-        for row in [cap_iface.upcast_ref::<gtk::Widget>(), cap_host.upcast_ref(), cap_port.upcast_ref(), cap_proto.upcast_ref(), cap_status.upcast_ref()] {
-            cap_group.add(row);
-        }
-        capp.append(&cap_group);
-
-        let cap_actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        cap_actions.set_halign(gtk::Align::End);
-        let cap_disconnect = gtk::Button::with_label(tr("Verbindungen trennen").as_str());
-        cap_disconnect.set_tooltip_text(Some(tr("Beendet die bestehenden Verbindungen zur eingetragenen Gegenstelle").as_str()));
-        let cap_block = gtk::Button::with_label(tr("Gegenstelle blockieren …").as_str());
-        cap_block.set_tooltip_text(Some(tr("Legt eine Firewall-Regel gegen die eingetragene Gegenstelle an").as_str()));
-        let cap_save = gtk::Button::with_label(tr("Als .pcap speichern …").as_str());
+        let cap_status = StatusCard::new("media-record-symbolic", "Bereit", "Zeichnet die Pakete dieses Laptops auf.");
+        let cap_save = button("Als .pcap speichern …");
         cap_save.set_tooltip_text(Some(tr("Speichert den Mitschnitt, z. B. zum Öffnen in Wireshark").as_str()));
-        cap_save.set_sensitive(false);
-        cap_actions.append(&cap_disconnect);
-        cap_actions.append(&cap_block);
-        cap_actions.append(&cap_save);
-        capp.append(&cap_actions);
+        cap_save.set_visible(false);
+        let cap_button = button("Mitschnitt starten");
+        cap_button.add_css_class("suggested-action");
+        cap_status.add_action(&help(
+            "Aufgezeichnet wird mit tcpdump; dafür fragt das System nach deinem Passwort. Inhalte von HTTPS sind verschlüsselt: Sichtbar sind Gegenstelle, Größe, DNS-Namen und der Servername beim Verbindungsaufbau. Unverschlüsseltes (HTTP, DNS) ist im Klartext lesbar.",
+        ));
+        cap_status.add_action(&cap_save);
+        cap_status.add_action(&cap_button);
+        let cap_host_row = info_row("Diese Gegenstelle", "Wirkt sofort, auch ohne Mitschnitt");
+        let cap_disconnect = button("Verbindungen trennen");
+        cap_disconnect.set_tooltip_text(Some(tr("Beendet die bestehenden Verbindungen zur eingetragenen Gegenstelle").as_str()));
+        let cap_block = button("Blockieren …");
+        cap_block.set_tooltip_text(Some(tr("Legt eine Firewall-Regel gegen die eingetragene Gegenstelle an").as_str()));
+        cap_host_row.add_suffix(&cap_disconnect);
+        cap_host_row.add_suffix(&cap_block);
+        cap_host_row.set_visible(false);
+        let cap_options = adw::ExpanderRow::new();
+        cap_options.set_title(tr("Was aufgezeichnet wird").as_str());
+        for row in [cap_iface.upcast_ref::<gtk::Widget>(), cap_host.upcast_ref(), cap_port.upcast_ref(), cap_proto.upcast_ref(), cap_host_row.upcast_ref()] {
+            cap_options.add_row(row);
+        }
+        let cap_group = group("", None);
+        cap_group.add(&cap_options);
+        capp.append(&cap_status.root);
+        capp.append(&cap_group);
 
         let cap_store = gio::ListStore::new::<glib::BoxedAnyObject>();
         // The search field narrows the list to rows that contain the text.
@@ -919,12 +812,19 @@ impl Ui {
             cap_view.append_column(&column);
         }
         let cap_scroller = gtk::ScrolledWindow::builder().min_content_height(440).child(&cap_view).build();
+        let cap_empty = gtk::Label::builder().label(tr("Hier erscheinen die Pakete, sobald der Mitschnitt läuft.").as_str()).wrap(true).margin_top(48).margin_bottom(48).build();
+        cap_empty.add_css_class("dim-label");
+        let cap_stack = gtk::Stack::new();
+        cap_stack.set_vhomogeneous(false);
+        cap_stack.add_named(&cap_empty, Some("empty"));
+        cap_stack.add_named(&cap_scroller, Some("list"));
         let cap_frame = gtk::Frame::new(None);
-        cap_frame.set_child(Some(&cap_scroller));
+        cap_frame.set_child(Some(&cap_stack));
         let cap_talk = group("Wer mit wem", Some("Die Gegenstellen dieses Mitschnitts nach Datenmenge."));
         cap_talk.set_visible(false);
         capp.append(&cap_talk);
         let cap_list_group = group("Pakete", Some("Neueste zuerst. → von diesem Laptop, ← zu diesem Laptop."));
+        cap_search.set_visible(false);
         cap_list_group.set_header_suffix(Some(&cap_search));
         cap_list_group.add(&cap_frame);
         capp.append(&cap_list_group);
@@ -939,22 +839,10 @@ impl Ui {
         let zone_cards = card_flow();
         let mut ncards = Vec::new();
         for (zone, label, _, css) in ZONES {
-            let c = stat_card(label, css);
-            c.sub.set_visible(true);
+            let c = zone_card(label, css);
             zone_cards.append(&c.root);
-            ncards.push((zone, c.number, c.sub, c.root));
+            ncards.push((zone, c.number, c.root));
         }
-        zone_cards.add_css_class("fw-clickable");
-        zone_cards.set_activate_on_single_click(true);
-        let zones_group = group(
-            "Wohin gehen die Verbindungen?",
-            Some("Aktive Verbindungen dieses Laptops nach dem Ort der Gegenstelle. Eine Kachel anklicken, um nur dieses Ziel zu zeigen."),
-        );
-        let net_stamp = gtk::Label::new(None);
-        net_stamp.add_css_class("dim-label");
-        zones_group.set_header_suffix(Some(&net_stamp));
-        zones_group.add(&zone_cards);
-        netp.append(&zones_group);
         // Total throughput from the kernel's interface counters: includes UDP/QUIC,
         // which the per-connection counters cannot see.
         let traffic = graph::Throughput::new();
@@ -965,13 +853,8 @@ impl Ui {
         traffic.area.set_margin_start(14);
         traffic.area.set_margin_end(14);
         traffic_card.append(&traffic.area);
-        netp.append(&traffic_card);
 
         let graph = graph::Graph::new();
-        let graph_group = group(
-            "Live-Bild",
-            Some("Jede Linie verbindet ein Programm mit einer Gegenstelle. Wandernde Punkte zeigen gemessenen Datenverkehr und seine Richtung (nur TCP – für UDP/QUIC führt das System keine Zähler). Fahre mit der Maus über einen Kasten, um seine Verbindungen hervorzuheben."),
-        );
         let graph_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         graph_card.add_css_class("card");
         graph.area.set_margin_top(12);
@@ -979,16 +862,13 @@ impl Ui {
         graph.area.set_margin_start(12);
         graph.area.set_margin_end(12);
         graph_card.append(&graph.area);
-        graph_group.add(&graph_card);
+        let graph_page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+        graph_page.append(&traffic_card);
+        graph_page.append(&graph_card);
 
-        let live = adw::SwitchRow::new();
-        live.set_title(tr("Live aktualisieren").as_str());
-        live.set_subtitle(tr("Alle 5 Sekunden, solange diese Seite offen ist").as_str());
+        let live = switch_row("Live aktualisieren", "Alle 5 Sekunden; bei anderer Seite oder im Hintergrund alle 15 Sekunden, damit nichts unbemerkt bleibt");
         live.set_active(true);
-        let resolve = adw::SwitchRow::new();
-        resolve.set_title(tr("Hostnamen auflösen").as_str());
-        resolve.set_subtitle(tr("Fragt den DNS-Server nach den Namen der Gegenstellen").as_str());
-        live.set_subtitle(tr("Alle 5 Sekunden; bei anderer Seite oder im Hintergrund alle 15 Sekunden, damit nichts unbemerkt bleibt").as_str());
+        let resolve = switch_row("Hostnamen auflösen", "Fragt den DNS-Server nach den Namen der Gegenstellen");
         let keep = adw::ComboRow::new();
         keep.set_title(tr("Beendete Verbindungen anzeigen").as_str());
         keep.set_subtitle(tr("Abgeblendet im Live-Bild und in der Programmliste").as_str());
@@ -999,37 +879,51 @@ impl Ui {
         net_settings.add(&keep);
         net_settings.add(&resolve);
         pages["settings"].append(&net_settings);
+        let data = group("Daten und Bericht", None);
+        for row in [&geo_row, &block_row, &export_row] {
+            data.add(row);
+        }
+        pages["settings"].append(&data);
 
-        let programs = group(
-            "Programme mit Verbindungen",
-            Some("→ ausgehend, ← eingehend. Verbindungen aus Docker-Containern und VMs erscheinen nicht als eigene Programme."),
-        );
-        let ports = group(
-            "Offene Ports – wer kann diesen Laptop erreichen?",
-            Some("Dienste, die auf eingehende Verbindungen warten."),
-        );
+        let programs = group("", Some("→ ausgehend, ← eingehend"));
+        programs.set_header_suffix(Some(&help("Verbindungen aus Docker-Containern und VMs erscheinen nicht als eigene Programme.")));
+        let ports = group("Wer kann diesen Laptop erreichen?", Some("Dienste, die auf eingehende Verbindungen warten."));
         let show_local = adw::SwitchRow::new();
         show_local.set_title(tr("Auch nur lokal erreichbare Ports zeigen").as_str());
         ports.add(&show_local);
+        let net_checks = gtk::Box::new(gtk::Orientation::Vertical, 24);
+        let (urgent, rest) = &findings["network"];
+        net_checks.append(urgent);
+        net_checks.append(rest);
 
-        // Three views of the same data instead of one long page.
+        // Views of the same data instead of one long page.
         let net_tabs = gtk::Stack::new();
         net_tabs.set_vhomogeneous(false);
-        net_tabs.add_titled(&graph_group, Some("graph"), tr("Live-Bild").as_str());
+        net_tabs.add_titled(&graph_page, Some("graph"), tr("Live-Bild").as_str());
         net_tabs.add_titled(&programs, Some("programs"), tr("Programme").as_str());
         net_tabs.add_titled(&ports, Some("ports"), tr("Offene Ports").as_str());
-        let net_switcher = gtk::StackSwitcher::new();
-        net_switcher.set_stack(Some(&net_tabs));
-        net_switcher.set_halign(gtk::Align::Center);
-        netp.append(&net_switcher);
+        net_tabs.add_titled(&net_checks, Some("checks"), tr("Prüfungen").as_str());
+        let graph_help = help(
+            "Jede Linie verbindet ein Programm mit einer Gegenstelle. Wandernde Punkte zeigen gemessenen Datenverkehr und seine Richtung (nur TCP – für UDP/QUIC führt das System keine Zähler).\n\nEine Kachel anklicken, um nur dieses Ziel zu zeigen. Mit der Maus über einen Kasten fahren, um seine Verbindungen hervorzuheben; anklicken zeigt, was sich damit tun lässt.",
+        );
+        let net_head = gtk::CenterBox::new();
+        net_head.set_center_widget(Some(&tabs(&net_tabs)));
+        net_head.set_end_widget(Some(&graph_help));
+        netp.append(&net_head);
+        netp.append(&zone_cards);
         netp.append(&net_tabs);
+        {
+            // The cards filter connections; they mean nothing for ports and checks.
+            let (cards, graph_help) = (zone_cards.clone(), graph_help.clone());
+            net_tabs.connect_visible_child_name_notify(move |stack| {
+                let name = stack.visible_child_name();
+                cards.set_visible(matches!(name.as_deref(), Some("graph" | "programs")));
+                graph_help.set_visible(name.as_deref() == Some("graph"));
+            });
+        }
 
         // antivirus
         let avp = &pages["antivirus"];
-        let scan_group = group(
-            "Virenscan",
-            Some("Der Scan läuft mit niedriger Priorität; ClamAV braucht dabei etwa 1 GB Arbeitsspeicher."),
-        );
         let targets = scan::targets();
         let target = adw::ComboRow::new();
         target.set_title(tr("Ordner").as_str());
@@ -1037,23 +931,28 @@ impl Ui {
         target.set_model(Some(&string_list(&labels)));
         target.set_use_markup(false);
         target.set_subtitle(tr(targets.first().map(|t| t.path.as_str()).unwrap_or("")).as_str());
-        let status = info_row("Bereit", "Noch kein Scan in dieser Sitzung.");
-        status.set_subtitle_lines(2);
-        let scan_spinner = gtk::Spinner::new();
-        scan_spinner.set_visible(false);
-        status.add_prefix(&scan_spinner);
-        let button = gtk::Button::with_label(tr("Scan starten").as_str());
+        let status = StatusCard::new("security-medium-symbolic", "Virenscan", "Sucht mit ClamAV nach Schadsoftware. Läuft mit niedriger Priorität und braucht etwa 1 GB Arbeitsspeicher.");
+        let button = button("Scan starten");
         button.add_css_class("suggested-action");
-        button.set_valign(gtk::Align::Center);
-        status.add_suffix(&button);
+        status.add_action(&button);
+        let scan_group = group("", None);
         scan_group.add(&target);
-        scan_group.add(&status);
+        avp.append(&status.root);
+        avp.append(&urgent_on("antivirus"));
         avp.append(&scan_group);
         let available = util::which("clamscan").is_some();
         if !available {
-            status.set_title(tr("ClamAV ist nicht installiert").as_str());
-            status.set_subtitle(tr("Installieren mit: sudo apt install clamav").as_str());
+            status.set_title("ClamAV ist nicht installiert");
+            status.set_subtitle("Installieren mit: sudo apt install clamav");
             button.set_sensitive(false);
+        }
+
+        // Pages that are only checks, and the rest of the checks below the controls.
+        for name in ["software", "system", "access"] {
+            pages[name].append(&urgent_on(name));
+        }
+        for name in ["firewall", "antivirus", "software", "system", "access", "docker"] {
+            pages[name].append(&findings[name].1);
         }
 
         let window = adw::ApplicationWindow::builder()
@@ -1073,6 +972,13 @@ impl Ui {
         ));
         narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
         window.add_breakpoint(narrow);
+        // Narrower still: the button of a status card moves below its text.
+        let slim = adw::Breakpoint::new(adw::BreakpointCondition::new_length(adw::BreakpointConditionLengthType::MaxWidth, 560.0, adw::LengthUnit::Sp));
+        slim.add_setter(&split, "collapsed", Some(&true.to_value()));
+        for card in [&overview.status, &fw_status, &deep_status, &cap_status, &status] {
+            slim.add_setter(&card.root, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        }
+        window.add_breakpoint(slim);
         if let Some((w, h)) = std::env::var("PICKET_SHOT_SIZE").ok().and_then(|s| {
             let (w, h) = s.split_once('x')?;
             Some((w.parse().ok()?, h.parse().ok()?))
@@ -1088,15 +994,12 @@ impl Ui {
             banner,
             refresh_btn,
             spinner,
-            stamp,
             badges,
-            counts,
-            device,
-            pages,
-            dynamic: RefCell::new(Vec::new()),
+            overview,
+            findings,
             net: NetView {
                 cards: ncards,
-                stamp: net_stamp,
+                checks: net_checks,
                 live,
                 resolve,
                 zone: Cell::new(None),
@@ -1162,7 +1065,6 @@ impl Ui {
             deep: DeepView {
                 status: deep_status,
                 button: deep_button,
-                spinner: deep_spinner,
                 cve: cve_row,
                 cve_button,
                 results: deep_results,
@@ -1176,6 +1078,9 @@ impl Ui {
                 host: cap_host,
                 port: cap_port,
                 proto: cap_proto,
+                filter: cap_options,
+                host_row: cap_host_row,
+                list: cap_stack,
                 status: cap_status,
                 button: cap_button,
                 save: cap_save,
@@ -1200,7 +1105,6 @@ impl Ui {
                 group: scan_group,
                 target,
                 status,
-                spinner: scan_spinner,
                 button,
                 found_rows: RefCell::new(Vec::new()),
                 available,
@@ -1259,7 +1163,7 @@ impl Ui {
                 let zone = usize::try_from(child.index()).ok().and_then(|i| ZONES.get(i)).map(|z| z.0);
                 let nv = &ui2.net;
                 nv.zone.set(if nv.zone.get() == zone { None } else { zone });
-                for (z, _, _, card) in &nv.cards {
+                for (z, _, card) in &nv.cards {
                     if nv.zone.get() == Some(*z) {
                         card.add_css_class("fw-selected");
                     } else {
@@ -1469,6 +1373,15 @@ impl Ui {
             let ui2 = ui.clone();
             ui.cap.button.connect_clicked(move |_| ui2.toggle_capture());
         }
+        for entry in [&ui.cap.host, &ui.cap.port] {
+            let ui2 = ui.clone();
+            entry.connect_changed(move |_| ui2.describe_filter());
+        }
+        for choice in [&ui.cap.iface, &ui.cap.proto] {
+            let ui2 = ui.clone();
+            choice.connect_selected_notify(move |_| ui2.describe_filter());
+        }
+        ui.describe_filter();
         {
             let ui2 = ui.clone();
             ui.cap.save.connect_clicked(move |_| ui2.save_capture());
@@ -1743,7 +1656,6 @@ impl Ui {
     }
 
     fn show_report(self: &Rc<Self>, r: &Report) {
-        self.stamp.set_label(tr(&format!("Stand {}", clock(r.generated))).as_str());
         self.banner.set_revealed(!r.privileged.available);
         self.render_firewall();
         *self.report.borrow_mut() = Some(r.clone());
@@ -1779,20 +1691,7 @@ impl Ui {
                 ui.show_report(&r);
             }),
         };
-        for (status, label) in &self.counts {
-            let n = match status {
-                Status::Crit => r.counts.crit,
-                Status::Warn => r.counts.warn,
-                Status::Unknown => r.counts.unknown,
-                Status::Info => r.counts.info,
-                Status::Ok => r.counts.ok,
-            };
-            label.set_label(tr(&n.to_string()).as_str());
-        }
-        let host = [&r.host.model, &r.host.os, &r.host.kernel, &r.host.bios];
-        for (row, value) in self.device.iter().zip(host) {
-            row.set_subtitle(tr(value).as_str());
-        }
+        self.render_overview(r, &actions);
         for (cat, badge) in &self.badges {
             let of = |s: Status| r.findings.iter().filter(|f| f.category == *cat && f.status == s && !f.accepted).count();
             let (crit, warn) = (of(Status::Crit), of(Status::Warn));
@@ -1808,42 +1707,108 @@ impl Ui {
             }
         }
 
-        // Replace the per-report groups.
-        let mut dynamic = self.dynamic.borrow_mut();
-        for (parent, g) in dynamic.drain(..) {
-            parent.remove(&g);
-        }
-        let urgent: Vec<&Finding> = r
-            .findings
-            .iter()
-            .filter(|f| !f.accepted && matches!(f.status, Status::Crit | Status::Warn))
-            .collect();
-        let g = group(
-            &format!("Handlungsbedarf ({})", urgent.len()),
-            Some("Die Prüfungen lesen nur. Geändert wird erst, wenn du „Beheben“ oder eine Firewall-Aktion bestätigst – vorher siehst du immer den Befehl."),
-        );
-        if urgent.is_empty() {
-            g.add(&info_row("Keine kritischen Befunde oder Warnungen", "Alles Wichtige ist in Ordnung."));
-        }
-        let mut sorted = urgent;
-        sorted.sort_by_key(|f| f.status);
-        for f in sorted {
-            g.add(&finding_row(f, &self.toasts, Some(&actions)));
-        }
-        let overview = &self.pages["overview"];
-        overview.append(&g);
-        dynamic.push((overview.clone(), g));
-
-        for (name, _, _, cat, _) in PAGES {
-            let Some(cat) = cat else { continue };
-            let g = group("Prüfungen", None);
-            for f in r.findings.iter().filter(|f| f.category == cat) {
+        let findings = |title: &str, list: &[&Finding]| {
+            let g = group(title, None);
+            for f in list {
                 g.add(&finding_row(f, &self.toasts, Some(&actions)));
             }
-            let parent = &self.pages[name];
-            parent.append(&g);
-            dynamic.push((parent.clone(), g));
+            g
+        };
+        for (name, _, _, cat, _) in PAGES {
+            let Some(cat) = cat else { continue };
+            let (urgent, rest): (Vec<&Finding>, Vec<&Finding>) = r.findings.iter().filter(|f| f.category == cat).partition(|f| needs_action(f));
+            let (urgent_slot, rest_slot) = &self.findings[name];
+            let title = if urgent.is_empty() { "Prüfungen" } else { "Weitere Prüfungen" };
+            fill(urgent_slot, &if urgent.is_empty() { vec![] } else { vec![findings("Handlungsbedarf", &urgent)] });
+            fill(rest_slot, &if rest.is_empty() { vec![] } else { vec![findings(title, &rest)] });
+            if name == "network" {
+                // Here the findings sit behind a tab; it carries the number from the sidebar.
+                let label = if urgent.is_empty() { tr("Prüfungen") } else { format!("{} ({})", tr("Prüfungen"), urgent.len()) };
+                self.net.tabs.page(&self.net.checks).set_title(&label);
+            }
         }
+    }
+
+    /// One sentence on how the laptop is doing, what to do about it, and what happened lately.
+    fn render_overview(self: &Rc<Self>, r: &Report, actions: &RowActions) {
+        let ov = &self.overview;
+        let c = &r.counts;
+        let (tone, icon, title) = match (c.crit, c.warn) {
+            (0, 0) => (Tone::Good, "security-high-symbolic", "Alles Wichtige ist in Ordnung".to_string()),
+            (0, 1) => (Tone::Warn, "dialog-warning-symbolic", "1 Warnung".to_string()),
+            (0, n) => (Tone::Warn, "dialog-warning-symbolic", format!("{n} Warnungen")),
+            (1, _) => (Tone::Bad, "dialog-error-symbolic", "1 kritischer Befund".to_string()),
+            (n, _) => (Tone::Bad, "dialog-error-symbolic", format!("{n} kritische Befunde")),
+        };
+        ov.status.set_busy(false);
+        ov.status.set_tone(tone);
+        ov.status.set_icon(icon);
+        ov.status.set_title(&title);
+        let mut parts = Vec::new();
+        match c.warn {
+            0 => {}
+            _ if c.crit == 0 => {} // already in the title
+            1 => parts.push("1 Warnung".to_string()),
+            n => parts.push(format!("{n} Warnungen")),
+        }
+        if c.unknown > 0 {
+            parts.push(format!("{} unklar", c.unknown));
+        }
+        parts.push(format!("{} in Ordnung", c.ok));
+        if c.accepted > 0 {
+            parts.push(format!("{} akzeptiert", c.accepted));
+        }
+        parts.push(format!("Stand {}", clock(r.generated)));
+        ov.status.set_subtitle(&parts.join(" · "));
+
+        let mut urgent: Vec<&Finding> = r.findings.iter().filter(|f| needs_action(f)).collect();
+        urgent.sort_by_key(|f| f.status);
+        let mut todo = Vec::new();
+        if !urgent.is_empty() {
+            let g = group("Handlungsbedarf", Some("Geändert wird erst, wenn du bestätigst – vorher siehst du immer den Befehl."));
+            for f in urgent {
+                g.add(&finding_row(f, &self.toasts, Some(actions)));
+            }
+            todo.push(g);
+        }
+        fill(&ov.todo, &todo);
+
+        let events = watch::events();
+        let recent = if events.is_empty() && watch::timer_enabled() {
+            Vec::new()
+        } else {
+            let g = group("Zuletzt passiert", None);
+            let (row, label, page) = if events.is_empty() {
+                (Some(info_row("Der Wächter ist ausgeschaltet", "Er prüft alle 5 Minuten im Hintergrund und meldet Änderungen.")), "Einschalten …", "settings")
+            } else {
+                (None, "Alle anzeigen", "history")
+            };
+            let btn = button(label);
+            let weak = Rc::downgrade(self);
+            btn.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.go_to(page);
+                }
+            });
+            match row {
+                Some(row) => {
+                    row.add_suffix(&btn);
+                    g.add(&row);
+                }
+                None => {
+                    btn.add_css_class("flat");
+                    g.set_header_suffix(Some(&btn));
+                    for e in events.iter().take(3) {
+                        g.add(&event_row(e, util::now()));
+                    }
+                }
+            }
+            vec![g]
+        };
+        fill(&ov.recent, &recent);
+
+        ov.device.set_title(tr(&r.host.model).as_str());
+        ov.device.set_subtitle(&format!("{} · Kernel {} · BIOS {}", r.host.os, r.host.kernel, r.host.bios));
     }
 
     /// Collect root-only data through the system's password dialog (polkit).
@@ -1931,22 +1896,30 @@ impl Ui {
 
         fv.updating.set(true);
         fv.toggle.remove_css_class("suggested-action");
-        fv.toggle.remove_css_class("destructive-action");
+        fv.toggle.set_visible(st.installed);
+        let (tone, icon, title) = if !st.installed {
+            (Tone::Bad, "security-low-symbolic", "ufw ist nicht installiert")
+        } else if !st.active {
+            (Tone::Bad, "security-low-symbolic", "Firewall ist ausgeschaltet")
+        } else if st.incoming == "allow" {
+            (Tone::Warn, "security-medium-symbolic", "Firewall lässt alles herein")
+        } else {
+            (Tone::Good, "security-high-symbolic", "Firewall ist eingeschaltet")
+        };
+        fv.status.set_tone(tone);
+        fv.status.set_icon(icon);
+        fv.status.set_title(title);
         if !st.installed {
-            fv.status.set_title(tr("ufw ist nicht installiert").as_str());
-            fv.status.set_subtitle(tr("Installieren mit: sudo apt install ufw").as_str());
+            fv.status.set_subtitle("Installieren mit: sudo apt install ufw");
         } else if st.active {
-            fv.status.set_title(tr("Firewall ist eingeschaltet").as_str());
-            fv.status.set_subtitle(tr(&format!(
+            fv.status.set_subtitle(&format!(
                 "Eingehende Verbindungen werden nach den Regeln unten gefiltert, ausgehende sind {}.",
                 if st.outgoing == "allow" { "erlaubt" } else { "eingeschränkt" }
-            )).as_str());
-            fv.toggle.set_label(tr("Ausschalten").as_str());
-            fv.toggle.add_css_class("destructive-action");
+            ));
+            fv.toggle.set_label(tr("Ausschalten …").as_str());
         } else {
-            fv.status.set_title(tr("Firewall ist ausgeschaltet").as_str());
-            fv.status.set_subtitle(tr("Alle offenen Ports sind aus dem Netz erreichbar. Regeln wirken erst nach dem Einschalten.").as_str());
-            fv.toggle.set_label(tr("Einschalten").as_str());
+            fv.status.set_subtitle("Alle offenen Ports sind aus dem Netz erreichbar. Regeln wirken erst nach dem Einschalten.");
+            fv.toggle.set_label(tr("Einschalten …").as_str());
             fv.toggle.add_css_class("suggested-action");
         }
         for w in [fv.toggle.upcast_ref::<gtk::Widget>(), fv.policy.upcast_ref(), fv.add.upcast_ref()] {
@@ -1969,8 +1942,7 @@ impl Ui {
                     "Die vorhandenen Regeln sind nur mit Administratorrechten lesbar",
                     "Neue Regeln kannst du trotzdem anlegen.",
                 );
-                let btn = gtk::Button::with_label(tr("Regeln anzeigen").as_str());
-                btn.set_valign(gtk::Align::Center);
+                let btn = button("Regeln anzeigen");
                 let weak = Rc::downgrade(self);
                 btn.connect_clicked(move |_| {
                     if let Some(ui) = weak.upgrade() {
@@ -1991,18 +1963,12 @@ impl Ui {
                         format!("{} · ufw {}", rule.comment, rule.raw.split(" comment '").next().unwrap_or(&rule.raw))
                     };
                     let row = info_row(&rule.describe(), &subtitle);
-                    let (icon, css) = match rule.action.as_str() {
-                        "allow" => ("object-select-symbolic", "success"),
-                        "limit" => ("dialog-warning-symbolic", "warning"),
-                        _ => ("dialog-error-symbolic", "error"),
-                    };
-                    let img = gtk::Image::from_icon_name(icon);
-                    img.add_css_class(css);
-                    row.add_prefix(&img);
-                    let btn = gtk::Button::from_icon_name("user-trash-symbolic");
-                    btn.add_css_class("flat");
-                    btn.set_valign(gtk::Align::Center);
-                    btn.set_tooltip_text(Some(tr("Regel löschen").as_str()));
+                    // A blocking rule is nothing to worry about, so no red here.
+                    row.add_prefix(&match rule.action.as_str() {
+                        "allow" | "limit" => symbol("object-select-symbolic", "success", "Lässt durch"),
+                        _ => symbol("action-unavailable-symbolic", "fw-quiet", "Sperrt"),
+                    });
+                    let btn = icon_button("user-trash-symbolic", "Regel löschen");
                     let (weak, raw, text) = (Rc::downgrade(self), rule.raw.clone(), rule.describe());
                     btn.connect_clicked(move |_| {
                         if let Some(ui) = weak.upgrade() {
@@ -2025,11 +1991,8 @@ impl Ui {
         }
         let mut rows: Vec<gtk::Widget> = Vec::new();
         for domain in fwctl::blocked_domains() {
-            let row = info_row(&domain, "gesperrt über /etc/hosts");
-            let btn = gtk::Button::from_icon_name("user-trash-symbolic");
-            btn.add_css_class("flat");
-            btn.set_valign(gtk::Align::Center);
-            btn.set_tooltip_text(Some(tr("Wieder freigeben").as_str()));
+            let row = info_row(&domain, "");
+            let btn = icon_button("user-trash-symbolic", "Wieder freigeben");
             let (weak, d) = (Rc::downgrade(self), domain.clone());
             btn.connect_clicked(move |_| {
                 if let Some(ui) = weak.upgrade() {
@@ -2286,36 +2249,25 @@ impl Ui {
                 }
                 let row = info_row(&title, &info.join(" · "));
                 row.set_subtitle_selectable(true);
-                let icon = if d.is_gateway {
-                    "network-server-symbolic"
-                } else if d.is_self {
-                    "computer-symbolic"
-                } else if d.random_mac {
-                    "phone-symbolic"
-                } else if n.wireless {
-                    "network-wireless-symbolic"
-                } else {
-                    "network-wired-symbolic"
-                };
-                row.add_prefix(&gtk::Image::from_icon_name(icon));
+                row.add_prefix(&symbol(device_icon(d, n.wireless), "fw-quiet", ""));
                 if !d.other_ips.is_empty() {
                     row.set_tooltip_text(Some(tr(&format!("Weitere Adressen: {}", d.other_ips.join(", "))).as_str()));
                 }
                 // Suffixes are packed from the right; the most important tag goes last.
                 if !d.active {
-                    row.add_suffix(&tag("zuletzt gesehen", "fw-z-loopback"));
+                    row.add_suffix(&tag("zuletzt gesehen", "fw-quiet"));
                 }
                 if d.random_mac && !d.is_self {
-                    row.add_suffix(&tag("zufällige MAC", "fw-z-loopback"));
+                    row.add_suffix(&tag("zufällige MAC", "fw-quiet"));
                 }
                 if d.is_new {
                     row.add_suffix(&tag("Neu", "warning"));
                 }
                 if d.is_self {
-                    row.add_suffix(&tag("Dieser Laptop", "success"));
+                    row.add_suffix(&tag("Dieser Laptop", "fw-quiet"));
                 }
                 if d.is_gateway {
-                    row.add_suffix(&tag("Router", "accent"));
+                    row.add_suffix(&tag("Router", "fw-quiet"));
                 }
                 if !d.is_self {
                     row.add_suffix(&self.device_menu(d));
@@ -2362,11 +2314,12 @@ impl Ui {
         let last = nv.last.borrow();
         let Some(n) = last.as_ref() else { return };
 
-        nv.stamp.set_label(tr(&format!("Stand {}", clock(n.generated))).as_str());
-        for (zone, number, sub, _) in &nv.cards {
+        for (zone, number, card) in &nv.cards {
             let t = n.totals.get(zone).cloned().unwrap_or_default();
-            number.set_label(tr(&t.connections.to_string()).as_str());
-            sub.set_label(tr(&format!("{} Gegenstellen · {} Programme", t.hosts, t.programs)).as_str());
+            number.set_label(&t.connections.to_string());
+            let hint = ZONES.iter().find(|z| z.0 == *zone).map(|z| z.2).unwrap_or("");
+            let counts = tr(&format!("{} Gegenstellen · {} Programme", t.hosts, t.programs));
+            card.set_tooltip_text(Some(&format!("{}\n{counts}\n{}", tr(hint), tr(&format!("Stand {}", clock(n.generated))))));
         }
 
         let zone_filter = self.selected_zone();
@@ -2462,12 +2415,12 @@ impl Ui {
             }
             // Suffixes are packed from the right, so add them in reverse order.
             if !closed.is_empty() {
-                row.add_suffix(&tag(&format!("{} beendet", closed.len()), "fw-z-loopback"));
+                row.add_suffix(&tag(&format!("{} beendet", closed.len()), "fw-quiet"));
             }
             if let Some(p) = program {
                 for (zone, label, _, css) in ZONES.into_iter().rev() {
                     if let Some(c) = p.zones.get(&zone).filter(|_| shown(zone)) {
-                        row.add_suffix(&tag(&format!("{label} {c}"), css));
+                        row.add_suffix(&tag(&format!("{} {c}", tr(label)), css));
                     }
                 }
             }
@@ -2506,7 +2459,7 @@ impl Ui {
                 let child = info_row(&format!("{} {}", if e.inbound { "←" } else { "→" }, addr_of(&e.remote, e.port)), &info.join(" · "));
                 child.add_css_class("monospace");
                 child.add_css_class("dim-label");
-                child.add_suffix(&tag("beendet", "fw-z-loopback"));
+                child.add_suffix(&tag("beendet", "fw-quiet"));
                 child.add_suffix(&self.endpoint_menu(&e.remote, e.port, e.inbound));
                 row.add_row(&child);
             }
@@ -2556,10 +2509,7 @@ impl Ui {
             };
             row.add_suffix(&tag(label, css));
             if matches!(l.exposure, Exposure::All | Exposure::Lan) && l.container.is_none() {
-                let btn = gtk::Button::from_icon_name("security-high-symbolic");
-                btn.add_css_class("flat");
-                btn.set_valign(gtk::Align::Center);
-                btn.set_tooltip_text(Some(tr("Firewall-Regel für diesen Port anlegen").as_str()));
+                let btn = icon_button("security-high-symbolic", "Firewall-Regel für diesen Port anlegen");
                 let (weak, port, proto) = (Rc::downgrade(self), l.port.to_string(), if l.proto == "udp" { 2 } else { 1 });
                 btn.connect_clicked(move |_| {
                     if let Some(ui) = weak.upgrade() {
@@ -2856,8 +2806,13 @@ impl Ui {
                         row.set_title(tr(&c.name).as_str());
                         row.set_subtitle(tr(&c.image).as_str());
                         // Suffixes are packed from the right.
+                        if c.looping() {
+                            row.add_suffix(&tag("startet ständig neu", "error"));
+                        }
                         if c.runs_as_root() {
-                            row.add_suffix(&tag("root", "fw-z-loopback"));
+                            let root = tag("root", "fw-quiet");
+                            root.set_tooltip_text(Some(tr("Das Programm im Container läuft als root").as_str()));
+                            row.add_suffix(&root);
                         }
                         if c.host_network {
                             row.add_suffix(&tag("Host-Netz", "warning"));
@@ -2890,10 +2845,7 @@ impl Ui {
                             };
                             child.add_suffix(&tag(reach, if p.open() { "error" } else { "success" }));
                             if p.open() {
-                                let btn = gtk::Button::from_icon_name("edit-copy-symbolic");
-                                btn.add_css_class("flat");
-                                btn.set_valign(gtk::Align::Center);
-                                btn.set_tooltip_text(Some(tr("Zeile für die Compose-Datei kopieren").as_str()));
+                                let btn = icon_button("edit-copy-symbolic", "Zeile für die Compose-Datei kopieren");
                                 let (line, toasts) = (p.local_binding(), ui.toasts.clone());
                                 btn.connect_clicked(move |b| {
                                     b.clipboard().set_text(&line);
@@ -2902,8 +2854,7 @@ impl Ui {
                                 child.add_suffix(&btn);
                                 let yaml = |f: &String| f.ends_with(".yml") || f.ends_with(".yaml");
                                 if !c.compose.service.is_empty() && !c.compose.files.is_empty() && c.compose.files.iter().all(yaml) {
-                                    let fix = gtk::Button::with_label(tr("Beschränken …").as_str());
-                                    fix.set_valign(gtk::Align::Center);
+                                    let fix = button("Beschränken …");
                                     fix.set_tooltip_text(Some(tr("Ändert die Compose-Datei so, dass der Port nur noch auf diesem Laptop erreichbar ist").as_str()));
                                     let (weak, compose, port) = (Rc::downgrade(&ui), c.compose.clone(), p.container_port.clone());
                                     fix.connect_clicked(move |_| {
@@ -3040,8 +2991,10 @@ impl Ui {
                                 if scan.examples.is_empty() {
                                     row.set_enable_expansion(false);
                                 } else {
-                                    row.add_row(&text_row(&scan.examples.join("\n"), &["monospace", "caption"], true));
-                                    row.add_row(&text_row("Empfehlung: ein neueres Image ziehen (docker compose pull && docker compose up -d) oder das Image neu bauen.", &["heading"], false));
+                                    row.add_row(&blocks_row(&[
+                                        Block { heading: "Gefunden", text: &scan.examples.join("\n"), raw: true },
+                                        Block { heading: "Empfehlung", text: "Ein neueres Image ziehen (docker compose pull && docker compose up -d) oder das Image neu bauen.", raw: false },
+                                    ]));
                                 }
                             }
                             Err((image, e)) => {
@@ -3113,23 +3066,13 @@ impl Ui {
             rows.push(
                 info_row(
                     "Noch keine Meldungen",
-                    if watch::timer_enabled() { "Der Wächter läuft; hier erscheint, was sich ändert." } else { "Der Wächter ist ausgeschaltet (Seite „Übersicht“)." },
+                    if watch::timer_enabled() { "Der Wächter läuft; hier erscheint, was sich ändert." } else { "Der Wächter ist ausgeschaltet (Seite „Einstellungen“)." },
                 )
                 .upcast(),
             );
         }
         for e in events.iter().take(60) {
-            let row = info_row(&e.title, &format!("{} · {}", clock_fmt(e.time, "%d.%m. %H:%M"), e.text));
-            let (icon, css) = match e.level.as_str() {
-                "crit" => ("dialog-error-symbolic", "error"),
-                "warn" => ("dialog-warning-symbolic", "warning"),
-                "ok" => ("object-select-symbolic", "success"),
-                _ => ("dialog-information-symbolic", "accent"),
-            };
-            let img = gtk::Image::from_icon_name(icon);
-            img.add_css_class(css);
-            row.add_prefix(&img);
-            rows.push(row.upcast());
+            rows.push(event_row(e, util::now()).upcast());
         }
         for r in &rows {
             hv.events.add(r);
@@ -3169,7 +3112,7 @@ impl Ui {
             if e.sent + e.received > 0 {
                 row.add_suffix(&gtk::Label::new(Some(tr(&format!("↑ {}  ↓ {}", util::format_bytes(e.sent), util::format_bytes(e.received))).as_str())));
             }
-            let css = ZONES.iter().find(|z| z.0.label() == e.zone).map(|z| z.3).unwrap_or("fw-z-loopback");
+            let css = ZONES.iter().find(|z| z.0.label() == e.zone).map(|z| z.3).unwrap_or("fw-quiet");
             row.add_suffix(&tag(&e.zone, css));
             rows.push(row.upcast());
         }
@@ -3193,6 +3136,7 @@ impl Ui {
             dv.results.add(&row);
             dv.rows.borrow_mut().push(row.upcast());
         }
+        dv.results.set_visible(!dv.rows.borrow().is_empty());
     }
 
     fn run_deep(self: &Rc<Self>) {
@@ -3201,9 +3145,9 @@ impl Ui {
             return;
         }
         dv.button.set_sensitive(false);
-        dv.spinner.set_visible(true);
-        dv.spinner.start();
-        dv.status.set_title(tr("Tiefenprüfung läuft").as_str());
+        dv.status.set_busy(true);
+        dv.status.set_tone(Tone::Calm);
+        dv.status.set_title("Tiefenprüfung läuft");
         enum Msg {
             Step(String),
             Done(Vec<Finding>),
@@ -3221,24 +3165,24 @@ impl Ui {
             let dv = &ui.deep;
             loop {
                 match rx.try_recv() {
-                    Ok(Msg::Step(text)) => dv.status.set_subtitle(tr(&text).as_str()),
+                    Ok(Msg::Step(text)) => dv.status.set_subtitle(&text),
                     Ok(Msg::Done(findings)) => {
                         let urgent = findings.iter().filter(|f| matches!(f.status, Status::Crit | Status::Warn)).count();
-                        dv.status.set_title(tr("Tiefenprüfung abgeschlossen").as_str());
-                        dv.status.set_subtitle(tr(&format!("{} · {urgent} mit Handlungsbedarf", clock_fmt(util::now(), "%H:%M"))).as_str());
+                        dv.status.set_tone(if urgent > 0 { Tone::Warn } else { Tone::Good });
+                        dv.status.set_title("Tiefenprüfung abgeschlossen");
+                        dv.status.set_subtitle(&format!("{} · {urgent} mit Handlungsbedarf", clock(util::now())));
                         ui.show_deep_results(&findings, true);
                         dv.running.set(false);
                         dv.button.set_sensitive(true);
-                        dv.spinner.stop();
-                        dv.spinner.set_visible(false);
+                        dv.status.set_busy(false);
                         return glib::ControlFlow::Break;
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         dv.running.set(false);
                         dv.button.set_sensitive(true);
-                        dv.spinner.stop();
-                        dv.status.set_title(tr("Tiefenprüfung abgebrochen").as_str());
+                        dv.status.set_busy(false);
+                        dv.status.set_title("Tiefenprüfung abgebrochen");
                         return glib::ControlFlow::Break;
                     }
                 }
@@ -3381,7 +3325,7 @@ impl Ui {
         if cv.running.get() {
             // Closing the pipe makes the root helper stop tcpdump.
             cv.stdin.borrow_mut().take();
-            cv.status.set_subtitle(tr("Wird beendet …").as_str());
+            cv.status.set_subtitle("Wird beendet …");
             return;
         }
         let request = capture::Request {
@@ -3447,12 +3391,15 @@ impl Ui {
         cv.packets.set(0);
         cv.bytes.set(0);
         cv.running.set(true);
-        cv.save.set_sensitive(false);
+        cv.save.set_visible(false);
+        cv.filter.set_expanded(false);
         cv.button.set_label(tr("Stoppen").as_str());
         cv.button.remove_css_class("suggested-action");
         cv.button.add_css_class("destructive-action");
-        cv.status.set_title(tr("Mitschnitt startet …").as_str());
-        cv.status.set_subtitle(tr("Warte auf die Passwortabfrage des Systems.").as_str());
+        cv.status.set_busy(true);
+        cv.status.set_tone(Tone::Calm);
+        cv.status.set_title("Mitschnitt startet …");
+        cv.status.set_subtitle("Warte auf die Passwortabfrage des Systems.");
 
         // Reader thread: store the raw capture, decode it, hand packets to the window.
         let (tx, rx) = std::sync::mpsc::channel::<CapMsg>();
@@ -3531,6 +3478,8 @@ impl Ui {
             }
             if !rows.is_empty() {
                 cv.packets.set(cv.packets.get() + rows.len() as u64);
+                cv.list.set_visible_child_name("list");
+                cv.search.set_visible(true);
                 rows.reverse(); // newest first
                 cv.store.splice(0, 0, &rows);
                 let n = cv.store.n_items();
@@ -3546,30 +3495,46 @@ impl Ui {
             let size = format!("{} Pakete · {} kB", cv.packets.get(), cv.bytes.get() / 1000);
             let Some((code, stderr, invalid)) = done else {
                 if cv.bytes.get() > 0 {
-                    cv.status.set_title(tr("Mitschnitt läuft").as_str());
-                    cv.status.set_subtitle(tr(&size).as_str());
+                    cv.status.set_title("Mitschnitt läuft");
+                    cv.status.set_subtitle(&size);
                 }
                 return glib::ControlFlow::Continue;
             };
             cv.running.set(false);
+            cv.status.set_busy(false);
             cv.stdin.borrow_mut().take();
             cv.button.set_label(tr("Mitschnitt starten").as_str());
             cv.button.remove_css_class("destructive-action");
             cv.button.add_css_class("suggested-action");
-            cv.save.set_sensitive(cv.bytes.get() > 24);
+            cv.save.set_visible(cv.bytes.get() > 24);
             if cv.bytes.get() > 0 && !invalid {
-                cv.status.set_title(tr("Mitschnitt beendet").as_str());
-                cv.status.set_subtitle(tr(&size).as_str());
+                cv.status.set_title("Mitschnitt beendet");
+                cv.status.set_subtitle(&size);
             } else if matches!(code, Some(126) | Some(127)) {
-                cv.status.set_title(tr("Abgebrochen").as_str());
-                cv.status.set_subtitle(tr("Ohne Passwort kann nichts aufgezeichnet werden.").as_str());
+                cv.status.set_title("Abgebrochen");
+                cv.status.set_subtitle("Ohne Passwort kann nichts aufgezeichnet werden.");
             } else {
-                cv.status.set_title(tr("Mitschnitt fehlgeschlagen").as_str());
+                cv.status.set_title("Mitschnitt fehlgeschlagen");
                 let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("Es kamen keine Daten an.");
-                cv.status.set_subtitle(tr(last).as_str());
+                cv.status.set_subtitle(last);
             }
             glib::ControlFlow::Break
         });
+    }
+
+    /// Say in one line what would be recorded, and offer what can be done about a single address.
+    fn describe_filter(&self) {
+        let cv = &self.cap;
+        let chosen = |row: &adw::ComboRow| row.selected_item().and_downcast::<gtk::StringObject>().map(|s| s.string().to_string()).unwrap_or_default();
+        let (host, port) = (cv.host.text().trim().to_string(), cv.port.text().trim().to_string());
+        let mut parts = vec![chosen(&cv.iface)];
+        parts.push(if host.is_empty() { tr("alle Gegenstellen") } else { host.clone() });
+        parts.push(if port.is_empty() { tr("alle Ports") } else { tr(&format!("Port {port}")) });
+        if cv.proto.selected() > 0 {
+            parts.push(chosen(&cv.proto));
+        }
+        cv.filter.set_subtitle(&parts.join(" · "));
+        cv.host_row.set_visible(host.parse::<IpAddr>().is_ok());
     }
 
     fn save_capture(self: &Rc<Self>) {
@@ -3616,8 +3581,12 @@ impl Ui {
 
     fn render_scan(&self, s: &ScanInfo) {
         let sv = &self.scan;
-        sv.spinner.set_visible(s.running);
-        sv.spinner.set_spinning(s.running);
+        sv.status.set_busy(s.running);
+        sv.status.set_tone(match s {
+            s if !s.infected.is_empty() => Tone::Bad,
+            s if !s.running && !s.cancelled && s.error.is_none() && s.finished.is_some() => Tone::Good,
+            _ => Tone::Calm,
+        });
         sv.target.set_sensitive(!s.running);
         sv.button.set_label(tr(if s.running { "Abbrechen" } else { "Scan starten" }).as_str());
         if s.running {
@@ -3627,30 +3596,30 @@ impl Ui {
             } else {
                 format!(" · {} Fund(e)", s.infected.len())
             };
-            sv.status.set_title(tr(&format!("Scan läuft – {} Dateien geprüft{found}", s.files)).as_str());
-            sv.status.set_subtitle(tr(if s.current.is_empty() { "Signaturen werden geladen …" } else { &s.current }).as_str());
+            sv.status.set_title(&format!("Scan läuft – {} Dateien geprüft{found}", s.files));
+            sv.status.set_subtitle(if s.current.is_empty() { "Signaturen werden geladen …" } else { &s.current });
         } else {
             sv.button.add_css_class("suggested-action");
             if let Some(e) = &s.error {
-                sv.status.set_title(tr("Scan fehlgeschlagen").as_str());
-                sv.status.set_subtitle(tr(e).as_str());
+                sv.status.set_title("Scan fehlgeschlagen");
+                sv.status.set_subtitle(e);
             } else if let Some(finished) = s.finished {
                 let secs = finished.saturating_sub(s.started);
-                sv.status.set_title(tr(&if s.cancelled {
+                sv.status.set_title(&if s.cancelled {
                     "Scan abgebrochen".to_string()
                 } else if s.infected.is_empty() {
                     "Keine Funde".to_string()
                 } else {
                     format!("{} Fund(e)", s.infected.len())
-                }).as_str());
+                });
                 let skipped = if s.skipped > 0 { format!(" · {} nicht lesbar", s.skipped) } else { String::new() };
-                sv.status.set_subtitle(tr(&format!(
+                sv.status.set_subtitle(&format!(
                     "{} · {} Dateien geprüft{skipped} · {}:{:02} min",
                     s.path,
                     s.files,
                     secs / 60,
                     secs % 60
-                )).as_str());
+                ));
             }
         }
         if sv.found_rows.borrow().len() != s.infected.len() {
@@ -3661,9 +3630,7 @@ impl Ui {
             for i in &s.infected {
                 let row = info_row(&i.signature, &i.path);
                 row.set_subtitle_selectable(true);
-                let img = gtk::Image::from_icon_name("dialog-error-symbolic");
-                img.add_css_class("error");
-                row.add_prefix(&img);
+                row.add_prefix(&symbol("dialog-error-symbolic", "error", "Kritisch"));
                 sv.group.add(&row);
                 rows.push(row.upcast::<gtk::Widget>());
             }
@@ -3685,7 +3652,7 @@ pub fn run(background: bool) -> std::process::ExitCode {
     app.connect_startup(|_| {
         gtk::Window::set_default_icon_name(APP_ID);
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
+        provider.load_from_string(widgets::CSS);
         if let Some(display) = gtk::gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }

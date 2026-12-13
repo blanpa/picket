@@ -272,6 +272,7 @@ pub fn containers() -> Vec<Container> {
         name: name.into(),
         image: image.into(),
         user: user.into(),
+        state: "running".into(),
         ports,
         compose_file: "/home/demo/shop/docker-compose.yml".into(),
         compose: Compose {

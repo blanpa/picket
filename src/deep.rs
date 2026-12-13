@@ -5,6 +5,7 @@
 //! Lynis audit. Everything is read-only.
 
 use crate::model::{Category, Finding, Status};
+use crate::persistence::{self, Entry, Kind};
 use crate::util;
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
@@ -153,64 +154,19 @@ fn scan_secrets(home: &Path) -> Finding {
 
 // --------------------------------------------------------------- autostart
 
-fn suspicious_path(command: &str) -> bool {
-    let first = command.split_whitespace().next().unwrap_or("");
-    ["/tmp/", "/dev/shm/", "/var/tmp/"].iter().any(|p| first.starts_with(p))
-}
-
 fn autostart(home: &Path) -> Finding {
     let f = Finding::new("deep.autostart", CAT, "Programme, die von selbst starten")
         .why("Schadsoftware trägt sich ein, um jeden Neustart zu überleben. Diese Liste zeigt, was unter deinem Konto automatisch startet.");
-    let mut entries: Vec<String> = Vec::new();
-    let mut odd: Vec<String> = Vec::new();
-    let mut add = |source: &str, name: &str, command: &str| {
-        let line = format!("{source}: {name}{}", if command.is_empty() { String::new() } else { format!(" → {command}") });
-        if suspicious_path(command) {
-            odd.push(line.clone());
-        }
-        entries.push(line);
-    };
-    let key_of = |text: &str, key: &str| -> String {
-        text.lines().find_map(|l| l.trim().strip_prefix(key)).unwrap_or("").trim().to_string()
-    };
-    for (dir, source, key) in [(home.join(".config/autostart"), "Autostart", "Exec="), (home.join(".config/systemd/user"), "systemd (Benutzer)", "ExecStart=")] {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-        files.sort();
-        for p in files {
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !["desktop", "service", "timer"].contains(&ext) {
-                continue;
-            }
-            let text = std::fs::read_to_string(&p).unwrap_or_default();
-            add(source, &p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), &key_of(&text, key));
-        }
-    }
-    if let Some(o) = util::run("crontab", &["-l"], 5).filter(|o| o.ok) {
-        for l in o.stdout.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            let command = l.split_whitespace().skip(5).collect::<Vec<_>>().join(" ");
-            add("cron", l, &command);
-        }
-    }
-    if Path::new("/etc/rc.local").exists() {
-        add("System", "/etc/rc.local", "");
-    }
-    for rc in [".bashrc", ".zshrc", ".profile", ".bash_profile"] {
-        let text = std::fs::read_to_string(home.join(rc)).unwrap_or_default();
-        for l in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
-            // Download-and-run or decode-and-run in a shell start file.
-            let piped = (l.contains("curl ") || l.contains("wget ")) && (l.contains("| sh") || l.contains("| bash") || l.contains("|sh") || l.contains("|bash"));
-            if piped || (l.contains("base64 -d") && l.contains("eval")) {
-                odd.push(format!("~/{rc}: lädt oder entschlüsselt Code beim Start der Shell"));
-            }
-        }
-    }
+    let places = persistence::places(home);
+    let entries: Vec<&Entry> = places.iter().filter(|p| p.kind == Kind::Startup).flat_map(|p| p.entries.iter().flatten()).collect();
+    let odd: Vec<&str> = entries.iter().filter(|e| e.odd).map(|e| e.text.as_str()).collect();
     if !odd.is_empty() {
         f.set(Status::Warn, format!("{} mit ungewöhnlichem Startbefehl.", util::plural(odd.len(), "Eintrag", "Einträge")))
             .details(odd)
             .fix("Prüfen, woher diese Einträge stammen, und unbekannte entfernen.", &[])
     } else {
         f.set(Status::Info, format!("{} gefunden, nichts Auffälliges.", util::plural(entries.len(), "Autostart-Eintrag", "Autostart-Einträge")))
-            .details(entries)
+            .details(entries.iter().map(|e| e.text.as_str()))
     }
 }
 
@@ -455,7 +411,6 @@ mod tests {
         assert_eq!(i, Some(67));
         assert_eq!(w, ["iptables module(s) loaded, but no rules active (FIRE-4512)"]);
         assert_eq!(s.len(), 1);
-        assert!(suspicious_path("/tmp/.x/run --daemon") && !suspicious_path("/usr/bin/remmina -i"));
         assert!(is_candidate(".env") && is_candidate("prod.env") && is_candidate("server.key"));
         assert!(!is_candidate(".env.example") && !is_candidate(".env-sample") && !is_candidate("notes.txt"));
     }

@@ -42,10 +42,28 @@ pub struct Container {
     /// The Docker control socket is mounted: the container can take over the host.
     pub docker_socket: bool,
     pub added_capabilities: Vec<String>,
+    /// Ports that are open right now; empty while the container is stopped.
     pub ports: Vec<Port>,
+    /// Ports the container opens whenever it starts.
+    pub configured_ports: Vec<Port>,
+    /// "running", "restarting", "paused", "exited", "created" …
+    pub state: String,
+    /// How often Docker has restarted it after it ended by itself.
+    pub restarts: u64,
+    pub exit_code: i64,
+    /// Time of the last start, as Docker writes it.
+    pub started: String,
+    pub mounts: Vec<Mount>,
     /// docker-compose file that defines the container, if any.
     pub compose_file: String,
     pub compose: Compose,
+}
+
+/// A file or folder of the laptop that a container uses.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Mount {
+    pub source: String,
+    pub writable: bool,
 }
 
 /// How `docker compose` started a container, from the labels it puts on it.
@@ -65,9 +83,55 @@ impl Container {
     }
 
     pub fn open_ports(&self) -> Vec<&Port> {
-        let mut seen = std::collections::HashSet::new();
-        self.ports.iter().filter(|p| p.open() && seen.insert((p.host_port, p.proto.as_str()))).collect()
+        reachable(&self.ports)
     }
+
+    /// The ports that become reachable from the network when the container starts.
+    pub fn ports_after_start(&self) -> Vec<&Port> {
+        reachable(&self.configured_ports)
+    }
+
+    pub fn running(&self) -> bool {
+        matches!(self.state.as_str(), "running" | "restarting" | "paused")
+    }
+
+    /// Ends again and again right after its start. The counter alone does not say so: it also
+    /// holds the crashes of a container that has been running well for weeks.
+    pub fn looping(&self) -> bool {
+        self.state == "restarting"
+            || (self.state == "running"
+                && self.restarts >= 3
+                && util::parse_time(&self.started).is_some_and(|t| util::now().saturating_sub(t) < LOOP_WINDOW_S))
+    }
+}
+
+/// Docker waits at most a minute between two restarts, so a looping container started recently.
+const LOOP_WINDOW_S: u64 = 600;
+
+/// The ports other machines can reach, once each (Docker lists IPv4 and IPv6 separately).
+fn reachable(ports: &[Port]) -> Vec<&Port> {
+    let mut seen = std::collections::HashSet::new();
+    ports.iter().filter(|p| p.open() && seen.insert((p.host_port, p.proto.as_str()))).collect()
+}
+
+/// Port bindings as `docker inspect` writes them: {"80/tcp": [{"HostIp": "", "HostPort": "8080"}]}.
+fn parse_ports(bindings: &serde_json::Value) -> Vec<Port> {
+    let mut ports = Vec::new();
+    for (key, bindings) in bindings.as_object().into_iter().flatten() {
+        let (cport, proto) = key.split_once('/').unwrap_or((key.as_str(), "tcp"));
+        for b in bindings.as_array().into_iter().flatten() {
+            if let Some(hp) = b["HostPort"].as_str().and_then(|p| p.parse().ok()) {
+                ports.push(Port {
+                    host_ip: b["HostIp"].as_str().unwrap_or("").to_string(),
+                    host_port: hp,
+                    container_port: cport.to_string(),
+                    proto: proto.to_string(),
+                });
+            }
+        }
+    }
+    ports.sort_by_key(|p| (p.host_port, p.host_ip.clone()));
+    ports
 }
 
 /// Parse `docker inspect` output (a JSON array of containers).
@@ -79,21 +143,6 @@ pub fn parse_inspect(json: &str) -> Vec<Container> {
     for c in v.as_array().into_iter().flatten() {
         let host = &c["HostConfig"];
         let labels = &c["Config"]["Labels"];
-        let mut ports = Vec::new();
-        for (key, bindings) in c["NetworkSettings"]["Ports"].as_object().into_iter().flatten() {
-            let (cport, proto) = key.split_once('/').unwrap_or((key.as_str(), "tcp"));
-            for b in bindings.as_array().into_iter().flatten() {
-                if let Some(hp) = b["HostPort"].as_str().and_then(|p| p.parse().ok()) {
-                    ports.push(Port {
-                        host_ip: b["HostIp"].as_str().unwrap_or("").to_string(),
-                        host_port: hp,
-                        container_port: cport.to_string(),
-                        proto: proto.to_string(),
-                    });
-                }
-            }
-        }
-        ports.sort_by_key(|p| (p.host_port, p.host_ip.clone()));
         let label = |key: &str| labels[key].as_str().unwrap_or("").to_string();
         let compose = Compose {
             project: label("com.docker.compose.project"),
@@ -101,24 +150,34 @@ pub fn parse_inspect(json: &str) -> Vec<Container> {
             dir: label("com.docker.compose.project.working_dir"),
             files: label("com.docker.compose.project.config_files").split(',').filter(|f| !f.is_empty()).map(String::from).collect(),
         };
+        // Named volumes belong to Docker; only bind mounts point to the user's own files.
+        let mounts: Vec<Mount> = c["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["Type"].as_str() == Some("bind"))
+            .filter_map(|m| Some(Mount { source: m["Source"].as_str()?.to_string(), writable: m["RW"].as_bool().unwrap_or(true) }))
+            .collect();
         out.push(Container {
             name: c["Name"].as_str().unwrap_or("").trim_start_matches('/').to_string(),
             image: c["Config"]["Image"].as_str().unwrap_or("").to_string(),
             privileged: host["Privileged"].as_bool().unwrap_or(false),
             user: c["Config"]["User"].as_str().unwrap_or("").to_string(),
             host_network: host["NetworkMode"].as_str() == Some("host"),
-            docker_socket: c["Mounts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|m| m["Source"].as_str().map(|s| s.ends_with("docker.sock")).unwrap_or(false)),
+            docker_socket: mounts.iter().any(|m| m.source.ends_with("docker.sock")),
             added_capabilities: host["CapAdd"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|x| x.as_str().map(String::from))
                 .collect(),
-            ports,
+            ports: parse_ports(&c["NetworkSettings"]["Ports"]),
+            configured_ports: parse_ports(&host["PortBindings"]),
+            state: c["State"]["Status"].as_str().unwrap_or("").to_string(),
+            restarts: c["RestartCount"].as_u64().unwrap_or(0),
+            exit_code: c["State"]["ExitCode"].as_i64().unwrap_or(0),
+            started: c["State"]["StartedAt"].as_str().unwrap_or("").to_string(),
+            mounts,
             compose_file: compose.files.first().unwrap_or(&compose.dir).clone(),
             compose,
         });
@@ -129,10 +188,15 @@ pub fn parse_inspect(json: &str) -> Vec<Container> {
 
 /// Running containers; None when Docker is not installed or not accessible.
 pub fn list() -> Option<Vec<Container>> {
+    Some(list_all()?.into_iter().filter(Container::running).collect())
+}
+
+/// Running and stopped containers.
+pub fn list_all() -> Option<Vec<Container>> {
     if crate::demo::enabled() {
         return Some(crate::demo::containers());
     }
-    let ids = util::run("docker", &["ps", "-q"], 6).filter(|o| o.ok)?;
+    let ids = util::run("docker", &["ps", "-aq"], 6).filter(|o| o.ok)?;
     let ids: Vec<&str> = ids.stdout.split_whitespace().collect();
     if ids.is_empty() {
         return Some(Vec::new());
@@ -391,6 +455,14 @@ mod tests {
     }
 
     #[test]
+    fn tells_a_restart_loop_from_old_crashes() {
+        let container = |restarts, ago| Container { state: "running".into(), restarts, started: util::format_time(util::now() - ago, "+%FT%T.123456789%:z"), ..Default::default() };
+        assert!(container(12, 20).looping());
+        assert!(!container(12, 86_400).looping()); // has been running for a day
+        assert!(!container(1, 20).looping()); // restarted once
+    }
+
+    #[test]
     fn parses_trivy_reports() {
         let json = r#"{"Results":[{"Target":"img (debian 12)","Vulnerabilities":[
             {"VulnerabilityID":"CVE-2024-1","PkgName":"openssl","InstalledVersion":"3.0.1","FixedVersion":"3.0.2","Severity":"HIGH","Title":"buffer overflow"},
@@ -411,11 +483,14 @@ mod tests {
           {"Name":"/nodered","Config":{"Image":"nodered/node-red","User":"node-red",
              "Labels":{"com.docker.compose.project":"cm","com.docker.compose.service":"nodered","com.docker.compose.project.working_dir":"/home/x/cm","com.docker.compose.project.config_files":"/home/x/cm/docker-compose.yml,/home/x/cm/docker-compose.override.yml"}},
            "HostConfig":{"Privileged":false,"NetworkMode":"cm_default","CapAdd":null},
-           "Mounts":[{"Source":"/home/x/data"}],
+           "Mounts":[{"Type":"bind","Source":"/home/x/data","RW":true},{"Type":"bind","Source":"/home/x/cfg","RW":false},{"Type":"volume","Source":"/var/lib/docker/volumes/v/_data","RW":true}],
+           "State":{"Status":"restarting","ExitCode":1,"StartedAt":"2026-12-12T13:29:30.490881377Z"},"RestartCount":136,
            "NetworkSettings":{"Ports":{"1880/tcp":[{"HostIp":"0.0.0.0","HostPort":"1890"},{"HostIp":"::","HostPort":"1890"}],"9000/tcp":null}}},
           {"Name":"/admin","Config":{"Image":"portainer","User":"","Labels":{}},
-           "HostConfig":{"Privileged":true,"NetworkMode":"host","CapAdd":["NET_ADMIN"]},
-           "Mounts":[{"Source":"/var/run/docker.sock"}],
+           "HostConfig":{"Privileged":true,"NetworkMode":"host","CapAdd":["NET_ADMIN"],
+             "PortBindings":{"8000/udp":[{"HostIp":"127.0.0.1","HostPort":"8000"}],"9443/tcp":[{"HostIp":"","HostPort":"9443"}]}},
+           "Mounts":[{"Type":"bind","Source":"/var/run/docker.sock","RW":true}],
+           "State":{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-12T13:29:30Z"},"RestartCount":0,
            "NetworkSettings":{"Ports":{"8000/udp":[{"HostIp":"127.0.0.1","HostPort":"8000"}]}}}]"#;
         let c = parse_inspect(json);
         assert_eq!(c.len(), 2);
@@ -428,7 +503,12 @@ mod tests {
         assert_eq!(node.compose.project, "cm");
         assert_eq!(node.compose.service, "nodered");
         assert_eq!(node.compose.files, ["/home/x/cm/docker-compose.yml", "/home/x/cm/docker-compose.override.yml"]);
+        assert!(node.running() && node.looping());
+        assert_eq!((node.restarts, node.exit_code), (136, 1));
+        assert_eq!(node.mounts, [Mount { source: "/home/x/data".into(), writable: true }, Mount { source: "/home/x/cfg".into(), writable: false }]);
         let admin = &c[1];
+        assert!(!admin.running() && !admin.looping());
+        assert_eq!(admin.ports_after_start().iter().map(|p| p.host_port).collect::<Vec<_>>(), [9443]);
         assert!(admin.privileged && admin.host_network && admin.docker_socket && admin.runs_as_root());
         assert!(admin.open_ports().is_empty());
         assert_eq!(admin.ports[0].local_binding(), "\"127.0.0.1:8000:8000/udp\"");
